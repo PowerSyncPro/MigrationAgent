@@ -39,7 +39,7 @@ High level checks
 - Basic system information: CPUs, RAM, available storage
 - Domain join state
 - Windows Server version
-- SQL Server installed on the local machine (**)
+- SQL Server installed on the  machine (**)
 - SQL Server Management Studio (PowerSyncPro will operate without this, but it is common place to have installed)
 - .NET 8 ASP.NET Hosting Bundle
 - Microsoft Visual C++ Redistributable
@@ -57,13 +57,13 @@ For more information, see [Requirements Validation on the PowerSyncPro Server](h
 Cleans up remnants of a migration.
 
 Clears:
-- deny logon rights (preserves Guest in local deny)
+- deny logon rights (preserves Guest in  deny)
 - resets lock screen policy (CSP + Policy paths)
 - clears legal notice.
 
-To be used in a situation where the PowerSyncPro Migration Agent doesn't clear out the lock screen, legal notice, or local GPO preventing user login.
+To be used in a situation where the PowerSyncPro Migration Agent doesn't clear out the lock screen, legal notice, or  GPO preventing user login.
 
-Login as a local administrator on the affected system and run this script.
+Login as a  administrator on the affected system and run this script.
 
 ## CreatePSPEntraIDApp.ps1
 
@@ -162,10 +162,10 @@ You must provide the domain associated with the SSL certificate and the DNS reco
 .\PSP-Replace-WebConfig.ps1 -Domain "psptraining.migsource.net"
 ```
 
-For a custom installation, you can also specify the local endpoint:
+For a custom installation, you can also specify the  endpoint:
 
 ```
-.\PSP-Replace-WebConfig.ps1 -Domain "psptraining.migsource.net" -LocalEndpoint "localhost:5000"
+.\PSP-Replace-WebConfig.ps1 -Domain "psptraining.migsource.net" -Endpoint "host:5000"
 ```
 
 For more information, see [Restrict Access to the Logon Page from the Internet](https://kb.powersyncpro.com/en_US/restrict-access-to-logon-page-from-the-internet).
@@ -206,7 +206,7 @@ Collected items include:
   - Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin
   - Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Operational
 - Local user profile names / SIDs / paths
-- 
+  
 ## PopulatePSPTX.ps1
 
 Copies a `TranslationTable.json` file into the PowerSyncPro Migration Agent folder for a specified runbook.
@@ -265,6 +265,7 @@ The script:
 - Generates an `<MSIName>-AutoInject.mst` file.
 - Leaves the original MSI unchanged.
 - Removes the temporary MSI after completion.
-- 
+
+  
 The MST is created in the same directory as the source MSI.
 
