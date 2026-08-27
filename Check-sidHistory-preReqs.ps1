@@ -4,8 +4,8 @@
 
 .NOTES
     Disclaimer:     This script is provided 'AS IS'. No warranty is provided either expressed or implied. Declaration Software Ltd cannot be held responsible for any misuse of the script.
-    Version: v2.11
-    Date:  4 May 2026
+    Version: v3.4
+    Date:  12 August 2026
 
 Overview:
     This version enhances reliability, evidence collection, and operational clarity for sidHistory migration prerequisite validation using PowerSyncPro.
@@ -59,13 +59,49 @@ Write-Host ""
 function Get-EvidenceDir {
     $root = $PSScriptRoot
     if (-not $root) { $root = (Get-Location).Path }
-    $dir = Join-Path $root "Evidence"
+    $dir = Join-Path $root "sidHistoryEvidence"
     New-Item -Path $dir -ItemType Directory -Force | Out-Null
     return $dir
 }
 
 function Get-ComputerFqdn {
     try { return ([System.Net.Dns]::GetHostEntry($env:COMPUTERNAME)).HostName } catch { return $env:COMPUTERNAME }
+}
+
+function Get-LocalDomainServer {
+    <#
+    .SYNOPSIS
+        Returns a DC in the LOCAL COMPUTER'S domain, regardless of which
+        domain the logged-on user belongs to.
+
+    .DESCRIPTION
+        Fixes the cross-domain-logon failure mode where Get-AD* cmdlets that
+        omit -Server default their ADWS connection to a DC in the logged-on
+        USER'S domain. When that domain's ADWS (TCP 9389) is unreachable from
+        this host, every such query fails with "Unable to contact the
+        server... Active Directory Web Services running." - even though the
+        LOCAL domain (the one this script needs to check) is perfectly
+        reachable.
+
+        Strategy:
+          1. Read the computer's own domain from Win32_ComputerSystem (not
+             the logged-on user's domain/token).
+          2. Use DC Locator (Get-ADDomainController -Discover), which relies
+             on DNS/LDAP - not ADWS - to find a live DC for that domain.
+          3. If this host is itself a DC, fall back to querying itself.
+    #>
+    $sysDomain = $null
+    try { $sysDomain = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).Domain } catch {}
+
+    if ($sysDomain) {
+        try {
+            $dc = Get-ADDomainController -DomainName $sysDomain -Discover -NextClosestSite -ErrorAction Stop
+            $name = ($dc.HostName | Select-Object -First 1)
+            if ($name) { return [string]$name }
+        } catch {}
+    }
+    # Fallback: the local machine (works when this host is a DC running ADWS).
+    return $env:COMPUTERNAME
 }
 
 function Export-EnvironmentSnapshot {
@@ -78,10 +114,14 @@ function Export-EnvironmentSnapshot {
         $computer = Get-ComputerFqdn
         $now      = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
 
+        # Bind to the LOCAL domain's DC (not the logged-on user's) so a
+        # cross-domain logon does not cause these lookups to fail.
+        $localServer = Get-LocalDomainServer
+
         $domain = $null
         $forest = $null
-        try { $domain = Get-ADDomain -ErrorAction Stop } catch {}
-        try { $forest = Get-ADForest -ErrorAction Stop } catch {}
+        try { $domain = Get-ADDomain -Server $localServer -ErrorAction Stop } catch {}
+        try { $forest = Get-ADForest -Server $localServer -ErrorAction Stop } catch {}
 
         $lastBoot = $null
         try { $lastBoot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime } catch {}
@@ -211,8 +251,13 @@ function Resolve-DomainServer {
       Attempts to turn a user-supplied "DOMAIN" portion from DOMAIN\Username into a suitable -Server value.
       Best effort:
         - If it looks like DNS already (contains a dot), use as-is.
-        - Else try Get-ADDomain -Identity <netbios> to obtain DNSRoot.
-        - Else fallback to the original value (may still work in some environments).
+        - Else use DC Locator (Get-ADDomainController -Discover) to find that
+          domain's DC directly. (DC Locator uses DNS/LDAP, not ADWS, so this
+          no longer depends on an ADWS connection to the logged-on user's
+          domain succeeding first - see Get-LocalDomainServer.)
+        - Else fall back to a Get-ADDomain -Identity lookup bound explicitly
+          to the LOCAL domain's DC.
+        - Else fall back to the original value (may still work in some environments).
     #>
     param(
         [Parameter(Mandatory=$true)]
@@ -222,7 +267,21 @@ function Resolve-DomainServer {
     if ($DomainToken -match '\.') { return $DomainToken }
 
     try {
-        $d = Get-ADDomain -Identity $DomainToken -ErrorAction Stop
+        $dc = Get-ADDomainController -DomainName $DomainToken -Discover -NextClosestSite -ErrorAction Stop
+        $dcHost = ($dc.HostName | Select-Object -First 1)
+        if ($dcHost) {
+            try {
+                $d = Get-ADDomain -Server $dcHost -ErrorAction Stop
+                if ($d.DNSRoot) { return $d.DNSRoot }
+            } catch {}
+            return [string]$dcHost
+        }
+    }
+    catch {}
+
+    try {
+        $localServer = Get-LocalDomainServer
+        $d = Get-ADDomain -Identity $DomainToken -Server $localServer -ErrorAction Stop
         return $d.DNSRoot
     }
     catch {
@@ -231,9 +290,440 @@ function Resolve-DomainServer {
     }
 }
 
+function Resolve-AccountSid {
+    <#
+    .SYNOPSIS
+        Resolves DOMAIN\Username or user@domain.com to a SID string.
+
+    .DESCRIPTION
+        Two-stage, ADWS-free strategy so foreign/cross-forest accounts can be
+        validated even when Active Directory Web Services (TCP 9389) to their
+        home domain is unreachable:
+
+          1. LSA translation (NTAccount.Translate) - fast, works for most trusts.
+          2. LDAP fallback (TCP 389) - binds to a DC in the account's OWN domain
+             (located via DC Locator) and reads objectSid directly. LDAP is
+             normally open across a trust even when ADWS and LSA down-level
+             name translation are not.
+    #>
+    param(
+        [Parameter(Mandatory=$true)][string]$Account
+    )
+
+    # Stage 1: LSA translation over the trust.
+    try {
+        $nt = New-Object System.Security.Principal.NTAccount($Account)
+        return $nt.Translate([System.Security.Principal.SecurityIdentifier]).Value
+    }
+    catch { }
+
+    # Stage 2: LDAP lookup in the account's home domain.
+    $domainToken = $null
+    $filter      = $null
+    if ($Account -match '\\') {
+        $parts       = $Account -split '\\', 2
+        $domainToken = $parts[0]
+        $sam         = ($parts[1] -replace '[()\\*]', '')
+        $filter      = "(&(objectClass=user)(sAMAccountName=$sam))"
+    }
+    elseif ($Account -match '@') {
+        $parts       = $Account -split '@', 2
+        $domainToken = $parts[1]
+        $safeUpn     = ($Account -replace '[()\\*]', '')
+        $filter      = "(&(objectClass=user)(userPrincipalName=$safeUpn))"
+    }
+    else {
+        throw "Could not resolve account '$Account'. Expected DOMAIN\Username or user@domain.com."
+    }
+
+    $dcHost = $null
+    try {
+        $dc     = Get-ADDomainController -DomainName $domainToken -Discover -NextClosestSite -ErrorAction Stop
+        $dcHost = ($dc.HostName | Select-Object -First 1)
+    }
+    catch {
+        throw "Could not locate a domain controller for domain '$domainToken'. Check the domain name spelling and that the domain is reachable. $($_.Exception.Message)"
+    }
+
+    try {
+        $root     = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$dcHost")
+        $searcher = New-Object System.DirectoryServices.DirectorySearcher($root)
+        $searcher.Filter   = $filter
+        $searcher.PageSize = 1
+        [void]$searcher.PropertiesToLoad.Add("objectSid")
+        $result = $searcher.FindOne()
+        if (-not $result) {
+            throw "No account matched '$Account' in domain '$domainToken' (searched DC '$dcHost')."
+        }
+        $sidBytes = $result.Properties["objectsid"][0]
+        return (New-Object System.Security.Principal.SecurityIdentifier($sidBytes, 0)).Value
+    }
+    catch {
+        throw "Could not resolve account '$Account' to a SID via LDAP on '$dcHost'. $($_.Exception.Message)"
+    }
+}
+
+function Test-ProtectedUsersGroup {
+    <#
+    .SYNOPSIS
+        Checks whether the given SID is a member of the Protected Users
+        group in the specified domain.
+
+    .DESCRIPTION
+        Resolves the actual Protected Users group SID by querying Get-ADDomain
+        on the target server and appending RID 525 to the returned DomainSID.
+        Group membership is then tested with strict SID equality - no name
+        match and no regex. This prevents false positives from same-named
+        local groups and avoids tripping on any SID that happens to end in
+        "-525".
+
+        Takes the account's SID directly (resolved via Resolve-AccountSid)
+        rather than a full AD user object, so this does not depend on a
+        prior Get-ADUser call to the account's own domain succeeding -
+        Get-ADPrincipalGroupMembership -Identity accepts a SID string just
+        as well as a user object.
+
+        Tri-state return (string):
+          "Passed"  - confirmed NOT a member of Protected Users
+          "Failed"  - confirmed member of Protected Users
+          "Unknown" - AD query failed (domain SID or group membership could
+                      not be retrieved). Reported separately so callers do
+                      not silently treat a query failure as a pass.
+    #>
+    param(
+        [Parameter(Mandatory=$true)][string]$Sid,
+        [Parameter(Mandatory=$true)][string]$Server
+    )
+
+    # Resolve the actual Protected Users SID in the user's home domain.
+    # If this fails we cannot determine membership with confidence - return Unknown.
+    try {
+        $domainSid         = (Get-ADDomain -Server $Server -ErrorAction Stop).DomainSID.Value
+        $protectedUsersSid = "$domainSid-525"
+    }
+    catch {
+        Write-Host "Protected Users Check: UNKNOWN - could not resolve domain SID ($($_.Exception.Message))" -ForegroundColor Yellow
+        return "Unknown"
+    }
+
+    try {
+        $groups = Get-ADPrincipalGroupMembership -Identity $Sid -Server $Server -ErrorAction Stop
+    }
+    catch {
+        Write-Host "Protected Users Check: UNKNOWN - group membership query failed ($($_.Exception.Message))" -ForegroundColor Yellow
+        return "Unknown"
+    }
+
+    $inProtectedUsers = $false
+    foreach ($g in $groups) {
+        if ($g.SID.Value -eq $protectedUsersSid) {
+            $inProtectedUsers = $true
+            break
+        }
+    }
+
+    if ($inProtectedUsers) {
+        Write-Host "Protected Users Check: FAILED" -ForegroundColor Red
+        Write-Host "Service account is a member of Protected Users." -ForegroundColor Red
+        Write-Host "NTLM authentication is blocked for Protected Users members." -ForegroundColor Red
+        Write-Host "DsAddSidHistory will fail. Remove the account from Protected Users before migration." -ForegroundColor Red
+        return "Failed"
+    }
+    else {
+        Write-Host "Protected Users Check: PASSED (not a member)" -ForegroundColor Green
+        return "Passed"
+    }
+}
+
+function Get-UserTransitiveSids {
+    <#
+    .SYNOPSIS
+        Returns a hashtable with the user's own SID plus every transitive group
+        SID, using the tokenGroups constructed attribute when available.
+
+    .DESCRIPTION
+        tokenGroups is the constructed attribute AD itself uses for its access
+        check. It is only readable when binding directly to a specific user
+        object (not via -Filter), so this helper uses Get-ADUser -Identity
+        exactly. If tokenGroups is not returned (locked-down delegated env,
+        or the account's home domain ADWS is unreachable), the function falls
+        back to Get-ADPrincipalGroupMembership -Recursive for a best-effort
+        transitive set. If both paths fail, the function returns a hashtable
+        with Status="Unknown" so callers can preserve tri-state semantics.
+
+        Takes the account's SID directly (resolved via Resolve-AccountSid)
+        rather than a full AD user object.
+
+        tokenGroups specifically requires a base-scope search bound to the
+        object's OWN DistinguishedName - Get-ADUser -Identity <SID> resolves
+        via a filtered search internally rather than a direct DN bind, and
+        AD refuses to compute tokenGroups over anything but a base search
+        ("The requested search operation is only supported for base
+        searches."). So the DN is resolved first via a plain (non-tokenGroups)
+        SID-based lookup, then re-queried by DN for the tokenGroups read.
+
+        Get-ADPrincipalGroupMembership -Identity DOES accept a SID string
+        directly (used in the fallback below), and already returns
+        transitive/nested group membership by design - it has no -Recursive
+        parameter (unlike Get-ADGroupMember, which needs one to expand
+        nested groups).
+
+        Returns a hashtable:
+          Status = "Ok" | "Unknown"
+          Sids   = [string[]] (user SID + group SIDs) or $null on Unknown
+          Source = "tokenGroups" | "Recursive" | "None"
+    #>
+    param(
+        [Parameter(Mandatory=$true)][string]$Sid,
+        [Parameter(Mandatory=$true)][string]$Server
+    )
+
+    # Primary: tokenGroups (constructed attribute; requires a base-scope
+    # bind to the object's own DN, so resolve the DN first).
+    try {
+        $dn = (Get-ADUser -Identity $Sid -Server $Server -ErrorAction Stop).DistinguishedName
+        $userObj = Get-ADUser -Identity $dn -Server $Server -Properties tokenGroups -ErrorAction Stop
+        $tg = @()
+        if ($userObj.tokenGroups) {
+            foreach ($entry in $userObj.tokenGroups) {
+                if ($entry -and $entry.Value) { $tg += $entry.Value }
+            }
+        }
+        if ($tg.Count -gt 0) {
+            $sids = @($Sid) + $tg
+            return @{ Status = "Ok"; Sids = $sids; Source = "tokenGroups" }
+        }
+        # tokenGroups returned empty -> treat as a soft failure and fall through.
+    }
+    catch {
+        Write-Host "tokenGroups read failed on $Server ($($_.Exception.Message)); trying recursive group membership fallback." -ForegroundColor Yellow
+    }
+
+    # Fallback: Get-ADPrincipalGroupMembership already returns transitive
+    # group membership by design - no -Recursive parameter exists on it.
+    try {
+        $groups = Get-ADPrincipalGroupMembership -Identity $Sid -Server $Server -ErrorAction Stop
+        $groupSids = @()
+        foreach ($g in $groups) {
+            if ($g.SID -and $g.SID.Value) { $groupSids += $g.SID.Value }
+        }
+        $sids = @($Sid) + $groupSids
+        return @{ Status = "Ok"; Sids = $sids; Source = "Recursive" }
+    }
+    catch {
+        Write-Host "Recursive group membership fallback failed on $Server ($($_.Exception.Message))." -ForegroundColor Yellow
+    }
+
+    return @{ Status = "Unknown"; Sids = $null; Source = "None" }
+}
+
+function Test-PrivilegedGroupMembershipBySid {
+    <#
+    .SYNOPSIS
+        SID-based FACT check for membership in Domain Admins (RID 512),
+        Enterprise Admins (RID 519, forest root domain only), and the
+        BUILTIN Administrators group (well-known SID S-1-5-32-544).
+
+    .DESCRIPTION
+        Name-based lookups break on localized AD installs (e.g. the group
+        is called "Administradores del dominio" in es-ES forests) and on
+        cross-forest queries where the parent-domain group names differ.
+        Resolving by SID is canonical and locale-independent.
+
+        Enterprise Admins exists only in the forest root domain. If the
+        current server is a child-domain DC and Get-ADForest fails, or the
+        forest root domain lookup fails, the EA branch is marked Unknown
+        but DA and Administrators are still evaluated.
+
+        This function reports the FACT of membership only. The caller
+        decides what that means for the overall Permissions verdict (ADMT /
+        Quest ODM require privileged membership as the PASS condition on
+        source, and as one of two PASS paths on target alongside the
+        delegated Migrate-SID-History extended right).
+
+        Returns a tri-state string:
+          "Yes"     = account IS a transitive member of at least one of
+                      Domain Admins / Enterprise Admins / Administrators.
+          "No"      = at least one branch resolved successfully and no
+                      privileged SID intersected the user's token.
+          "Unknown" = neither Domain Admins nor Enterprise Admins SIDs
+                      could be resolved (BUILTIN\Administrators alone is
+                      too weak to declare a definitive "No").
+    #>
+    param(
+        [Parameter(Mandatory=$true)][hashtable]$UserSidSet,
+        [Parameter(Mandatory=$true)][string]$Server,
+        [Parameter(Mandatory=$false)][string]$RoleLabel = ""
+    )
+
+    $prefix = if ($RoleLabel) { "$RoleLabel privileged-group check" } else { "Privileged-group check" }
+
+    if ($UserSidSet.Status -ne "Ok" -or -not $UserSidSet.Sids) {
+        Write-Host "$prefix UNKNOWN - could not enumerate user's transitive group SIDs" -ForegroundColor Yellow
+        return "Unknown"
+    }
+
+    $userSids = $UserSidSet.Sids
+
+    # Resolve Domain Admins (RID 512) via the source/target domain SID.
+    $domainAdminsSid = $null
+    try {
+        $domainSid = (Get-ADDomain -Server $Server -ErrorAction Stop).DomainSID.Value
+        $domainAdminsSid = "$domainSid-512"
+    }
+    catch {
+        Write-Host "$prefix - Domain Admins SID lookup failed on $Server ($($_.Exception.Message))" -ForegroundColor Yellow
+    }
+
+    # Resolve Enterprise Admins (RID 519) via the forest root domain.
+    $enterpriseAdminsSid = $null
+    $eaBranchUnknown = $false
+    try {
+        $forestRootFqdn = (Get-ADForest -Server $Server -ErrorAction Stop).RootDomain
+        if ($forestRootFqdn) {
+            try {
+                $forestRootDomainSid = (Get-ADDomain -Identity $forestRootFqdn -Server $forestRootFqdn -ErrorAction Stop).DomainSID.Value
+                $enterpriseAdminsSid = "$forestRootDomainSid-519"
+            }
+            catch {
+                Write-Host "$prefix - Enterprise Admins forest-root lookup failed ($forestRootFqdn): $($_.Exception.Message)" -ForegroundColor Yellow
+                $eaBranchUnknown = $true
+            }
+        }
+        else {
+            $eaBranchUnknown = $true
+        }
+    }
+    catch {
+        Write-Host "$prefix - Get-ADForest failed on $Server ($($_.Exception.Message)); Enterprise Admins branch will be UNKNOWN" -ForegroundColor Yellow
+        $eaBranchUnknown = $true
+    }
+
+    # BUILTIN\Administrators - well-known SID, no lookup required.
+    $builtinAdminsSid = "S-1-5-32-544"
+
+    # Intersect.
+    $daBranchResolved = $domainAdminsSid -ne $null
+    $eaBranchResolved = $enterpriseAdminsSid -ne $null
+    $builtinBranchResolved = $true
+
+    $isPrivileged = $false
+    if ($daBranchResolved -and ($userSids -contains $domainAdminsSid)) { $isPrivileged = $true }
+    if ($eaBranchResolved -and ($userSids -contains $enterpriseAdminsSid)) { $isPrivileged = $true }
+    if ($builtinBranchResolved -and ($userSids -contains $builtinAdminsSid)) { $isPrivileged = $true }
+
+    if ($isPrivileged) {
+        Write-Host "${prefix}: account IS a member of a privileged group (Domain Admins / Enterprise Admins / Administrators)" -ForegroundColor Green
+        return "Yes"
+    }
+
+    # Not privileged by any resolved branch. If DA and EA both failed, we
+    # cannot declare a definitive "No" (BUILTIN\Administrators alone does
+    # not cover the domain/forest admin paths).
+    if (-not $daBranchResolved -and -not $eaBranchResolved) {
+        Write-Host "$prefix UNKNOWN - neither Domain Admins nor Enterprise Admins SIDs could be resolved" -ForegroundColor Yellow
+        return "Unknown"
+    }
+
+    if ($eaBranchUnknown) {
+        Write-Host "${prefix}: account is NOT a member of any resolved privileged group (Enterprise Admins branch was UNKNOWN; DA and BUILTIN cleared)" -ForegroundColor Cyan
+    }
+    else {
+        Write-Host "${prefix}: account is NOT a member of any privileged group" -ForegroundColor Cyan
+    }
+    return "No"
+}
+
+function Test-MigrateSidHistoryAcl {
+    <#
+    .SYNOPSIS
+        Verifies the user (or any of its transitive groups) holds either the
+        Migrate-SID-History ExtendedRight or GenericAll on the domain root.
+
+    .DESCRIPTION
+        Uses the already-expanded tokenGroups SID set from Get-UserTransitiveSids
+        so nested-group delegations are detected.
+
+        Reads the ACL via an explicit LDAP bind to $Server rather than the
+        "AD:" PSDrive. The AD: PSDrive connects using the logged-on USER'S
+        default domain context regardless of the DN path given to it, so
+        under a cross-domain logon it can fail with "Unable to contact...
+        Active Directory Web Services" even when $Server itself is
+        reachable. Matching ACEs by raw SID (the rules are requested typed
+        as SecurityIdentifier) also removes the per-ACE
+        IdentityReference.Translate() call, which itself could depend on
+        reaching a foreign domain.
+
+        Returns a tri-state string:
+          "Passed"  = delegated right confirmed on domain root ACL.
+          "Failed"  = no matching ACE found.
+          "Unknown" = SID set could not be built OR the ACL could not be read.
+    #>
+    param(
+        [Parameter(Mandatory=$true)][hashtable]$UserSidSet,
+        [Parameter(Mandatory=$true)][string]$Server
+    )
+
+    if ($UserSidSet.Status -ne "Ok" -or -not $UserSidSet.Sids) {
+        Write-Host "Migrate-SID-History ACL check: UNKNOWN (transitive SID set unavailable; fallback source=$($UserSidSet.Source))" -ForegroundColor Yellow
+        return "Unknown"
+    }
+
+    $allSids = $UserSidSet.Sids
+
+    try {
+        $domainDN = (Get-ADDomain -Server $Server -ErrorAction Stop).DistinguishedName
+    }
+    catch {
+        Write-Host "Migrate-SID-History ACL check: UNKNOWN (could not resolve domain DN on ${Server}: $($_.Exception.Message))" -ForegroundColor Yellow
+        return "Unknown"
+    }
+
+    $rules = $null
+    try {
+        $de    = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$Server/$domainDN")
+        $rules = $de.ObjectSecurity.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+    }
+    catch {
+        Write-Host "Migrate-SID-History ACL check: UNKNOWN (LDAP://$Server/$domainDN ACL read failed: $($_.Exception.Message))" -ForegroundColor Yellow
+        return "Unknown"
+    }
+
+    $sidHistoryGuid = [Guid]"ba33815a-4f93-4c76-87f3-57574bff8109"
+    $hasPermission = $false
+
+    foreach ($ace in $rules) {
+        if ($ace.AccessControlType -ne 'Allow') { continue }
+        if (-not ($allSids -contains $ace.IdentityReference.Value)) { continue }
+
+        $hasRight =
+            (
+                (($ace.ActiveDirectoryRights -band [System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight) -ne 0) -and
+                ($ace.ObjectType -eq $sidHistoryGuid)
+            ) -or
+            (
+                (($ace.ActiveDirectoryRights -band [System.DirectoryServices.ActiveDirectoryRights]::GenericAll) -ne 0)
+            )
+
+        if ($hasRight) { $hasPermission = $true; break }
+    }
+
+    if ($hasPermission) {
+        Write-Host "Migrate-SID-History ACL check: PASSED (delegated right confirmed on domain root)" -ForegroundColor Green
+        return "Passed"
+    }
+    else {
+        Write-Host "Migrate-SID-History ACL check: FAILED (no Migrate-SID-History ExtendedRight or GenericAll on domain root for user or any transitive group)" -ForegroundColor Red
+        return "Failed"
+    }
+}
+
 function Get-PDCeRole {
     try {
-        $domain = Get-ADDomain -ErrorAction Stop
+        # Bind to the LOCAL domain's DC so a cross-domain logon does not
+        # misdirect this query to the (possibly unreachable) user domain.
+        $localServer = Get-LocalDomainServer
+        $domain = Get-ADDomain -Server $localServer -ErrorAction Stop
         $pdcEmulator = $domain.PDCEmulator
         $currentComputer = Get-ComputerFqdn
 
@@ -265,15 +755,20 @@ function Get-LastReboot {
 
 function Get-SourceGroupCheck {
     try {
-        $netBiosName = (Get-ADDomain).NetBIOSName
+        # Bind to the LOCAL domain's DC so a cross-domain logon does not
+        # misdirect these queries to the (possibly unreachable) user domain.
+        $localServer = Get-LocalDomainServer
+        $adDomain    = Get-ADDomain -Server $localServer -ErrorAction Stop
+        $netBiosName = $adDomain.NetBIOSName
         $groupName = $netBiosName + '$$$'
 
         # Retrieve the group and include GroupScope so we can validate it is Domain Local
         $group = Get-ADGroup `
             -Filter { Name -eq $groupName } `
-            -SearchBase (Get-ADDomain).DistinguishedName `
+            -SearchBase $adDomain.DistinguishedName `
             -SearchScope Subtree `
             -Properties GroupScope `
+            -Server $localServer `
             -ErrorAction Stop
 
         if (-not $group) {
@@ -289,7 +784,7 @@ function Get-SourceGroupCheck {
             return $false
         }
 
-        $members = Get-ADGroupMember -Identity $group.DistinguishedName -ErrorAction Stop
+        $members = Get-ADGroupMember -Identity $group.DistinguishedName -Server $localServer -ErrorAction Stop
 
         if ($members.Count -gt 0) {
             Write-Host "Group Check: FAILED" -ForegroundColor Red
@@ -318,37 +813,137 @@ function Get-TcpipClientSupport {
         if ($value.$regValue -ne 1) {
             Write-Host "TcpipClientSupport test: FAILED" -ForegroundColor Red
             Write-Host "Registry value '$regValue' is not set to 1." -ForegroundColor Red
-            return $false
+            return @{ Passed = $false; Note = "" }
         }
 
         $lastReboot = Get-LastReboot
         if ($null -eq $lastReboot) {
             Write-Host "TcpipClientSupport test: PASSED (with warning)" -ForegroundColor Yellow
             Write-Host "Unable to retrieve last reboot time. If TcpipClientSupport was set recently, a reboot may still be required." -ForegroundColor Yellow
-            return $true
+            return @{ Passed = $true; Note = "NOTE: Unable to retrieve last reboot time. If this setting was recently added, a reboot is required to activate." }
         }
 
         $daysSinceReboot = (Get-Date) - $lastReboot
+        $days = $daysSinceReboot.TotalDays.ToString('N0')
         if ($daysSinceReboot.TotalDays -gt 7) {
             Write-Host "TcpipClientSupport test: PASSED (with warning)" -ForegroundColor Yellow
-            Write-Host "This server has not been rebooted in $($daysSinceReboot.TotalDays.ToString('N0')) days." -ForegroundColor Yellow
+            Write-Host "This server has not been rebooted in $days days." -ForegroundColor Yellow
             Write-Host "If 'TcpipClientSupport' was changed recently, reboot is required for it to take effect." -ForegroundColor Yellow
-            return $true
+            return @{ Passed = $true; Note = "NOTE: This server has not rebooted in $days days. If this setting was recently added, a reboot is required to activate." }
         }
 
         Write-Host "TcpipClientSupport test: PASSED" -ForegroundColor Green
-        return $true
+        return @{ Passed = $true; Note = "" }
     }
     catch {
         Write-Host "TcpipClientSupport test: FAILED" -ForegroundColor Red
         Write-Host "Error checking TcpipClientSupport: $($_.Exception.Message)" -ForegroundColor Red
+        return @{ Passed = $false; Note = "" }
+    }
+}
+
+# ----------------------
+# Windows Server 2025 + Workgroup Detection (PSP Server)
+# ----------------------
+function Get-PSPWorkgroupServer2025Check {
+    <#
+    .SYNOPSIS
+        Detects Windows Server 2025 (build >= 26100) joined to a WORKGROUP on
+        the PSP server. PowerSyncPro requires domain membership on 2025+
+        servers unless a Remote Sync Agent is used. Returns $true (Passed)
+        unless both conditions are met, in which case returns $false (Failed).
+    #>
+    Write-Host "Windows Server 2025 / Workgroup Membership Check (PSP Server)" -ForegroundColor Cyan
+    Write-Host ("-" * 52) -ForegroundColor Cyan
+
+    $buildNumber = 0
+    $partOfDomain = $true
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        $buildNumber = [int]$os.BuildNumber
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+        $partOfDomain = [bool]$cs.PartOfDomain
+    }
+    catch {
+        Write-Host "Could not determine OS build/domain membership: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host "Server 2025 / Workgroup check: SKIPPED" -ForegroundColor Yellow
+        return $true
+    }
+
+    $isServer2025 = ($buildNumber -ge 26100)
+
+    if ($isServer2025 -and -not $partOfDomain) {
+        Write-Host "Windows Server 2025 / Workgroup Check: FAILED" -ForegroundColor Red
+        Write-Host "Windows Server 2025 has been detected in a WORKGROUP. When running PowerSyncPro on a 2025+ server, it will need to be joined to the target Active Directory domain, or a Remote Sync Agent will need to be used." -ForegroundColor Red
         return $false
     }
+    elseif ($isServer2025) {
+        Write-Host "Windows Server 2025 detected (build $buildNumber), domain-joined." -ForegroundColor Green
+        Write-Host "Windows Server 2025 / Workgroup Check: PASSED" -ForegroundColor Green
+    }
+    else {
+        Write-Host "OS build: $buildNumber (not Server 2025). Workgroup check not applicable." -ForegroundColor Cyan
+        Write-Host "Windows Server 2025 / Workgroup Check: PASSED" -ForegroundColor Green
+    }
+
+    return $true
 }
 
 # ----------------------
 # Connectivity tests
 # ----------------------
+function Test-IsPrivateIPv4 {
+    param([Parameter(Mandatory=$true)][string]$IP)
+    $addr = $null
+    if (-not [System.Net.IPAddress]::TryParse($IP, [ref]$addr)) { return $false }
+    if ($addr.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return $true } # skip IPv6 here
+    $b = $addr.GetAddressBytes()
+    if ($b[0] -eq 10)                                      { return $true }  # 10.0.0.0/8
+    if ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) { return $true }  # 172.16.0.0/12
+    if ($b[0] -eq 192 -and $b[1] -eq 168)                  { return $true }  # 192.168.0.0/16
+    if ($b[0] -eq 100 -and $b[1] -ge 64 -and $b[1] -le 127) { return $true }  # 100.64.0.0/10 CGNAT
+    if ($b[0] -eq 169 -and $b[1] -eq 254)                  { return $true }  # link-local
+    if ($b[0] -eq 127)                                     { return $true }  # loopback
+    return $false
+}
+
+function Test-DnsResolution {
+    <#
+    .SYNOPSIS
+        Resolves a name, PRINTS the addresses returned, and warns when a name
+        resolves to a PUBLIC address - the tell-tale sign that there is no
+        internal DNS path (conditional forwarder / stub zone) to that domain
+        and the query fell through to a public resolver (e.g. a parking/
+        wildcard IP). In that case the port tests that follow are meaningless
+        until DNS is corrected.
+    #>
+    param([Parameter(Mandatory=$true)][string]$Name)
+    try {
+        $recs = Resolve-DnsName -Name $Name -Type A -ErrorAction Stop | Where-Object { $_.IPAddress }
+        $ips  = @($recs | Select-Object -ExpandProperty IPAddress -Unique)
+        if (-not $ips -or $ips.Count -eq 0) {
+            Write-Host "DNS Test: FAILED (no A record for $Name)" -ForegroundColor Red
+            return $false
+        }
+        Write-Host "DNS Test: PASSED ($Name -> $($ips -join ', '))" -ForegroundColor Green
+        $anyPublic = $false
+        foreach ($ip in $ips) {
+            if (-not (Test-IsPrivateIPv4 -IP $ip)) {
+                $anyPublic = $true
+                Write-Host "WARNING: $Name resolved to PUBLIC address $ip." -ForegroundColor Yellow
+                Write-Host "         This usually means there is no internal DNS path to that domain and the name" -ForegroundColor Yellow
+                Write-Host "         fell through to a public resolver. Add a conditional forwarder/stub zone for" -ForegroundColor Yellow
+                Write-Host "         the other domain and re-test - the port results below cannot be trusted yet." -ForegroundColor Yellow
+            }
+        }
+        return (-not $anyPublic)
+    }
+    catch {
+        Write-Host "DNS Test: FAILED ($($_.Exception.Message))" -ForegroundColor Red
+        return $false
+    }
+}
+
 function Test-Port {
     param(
         [Parameter(Mandatory=$true)][string]$ComputerName,
@@ -388,7 +983,6 @@ function Test-AdConnectivityProfile {
         Smb445      = $false
         Ldap389     = $false
         Ldaps636    = $false
-        Kerberos88  = $false
     }
 
     # DNS
@@ -406,7 +1000,6 @@ function Test-AdConnectivityProfile {
     $results.Smb445     = Test-Port -ComputerName $TargetFqdn -Port 445 -Label "SMB"
     $results.Ldap389    = Test-Port -ComputerName $TargetFqdn -Port 389 -Label "LDAP"
     $results.Ldaps636   = Test-Port -ComputerName $TargetFqdn -Port 636 -Label "LDAPS"
-    $results.Kerberos88 = Test-Port -ComputerName $TargetFqdn -Port 88  -Label "Kerberos"
 
     Show-RpcDynamicPortGuidance -TargetFqdn $TargetFqdn
 
@@ -424,14 +1017,18 @@ function Test-PSPTGTIDHistoryConnectivity {
         [Parameter(Mandatory=$true)][string]$SourceFqdn
     )
 
-    $rpcPassed = Test-Port -ComputerName $SourceFqdn -Port 135 -Label "RPC Endpoint Mapper"
-    $smbPassed = Test-Port -ComputerName $SourceFqdn -Port 445 -Label "SMB"
+    $dnsPassed  = Test-DnsResolution -Name $SourceFqdn
+    $rpcPassed  = Test-Port -ComputerName $SourceFqdn -Port 135 -Label "RPC Endpoint Mapper"
+    $smbPassed  = Test-Port -ComputerName $SourceFqdn -Port 445 -Label "SMB"
+    $ldapPassed = Test-Port -ComputerName $SourceFqdn -Port 389 -Label "LDAP"
 
     Show-RpcDynamicPortGuidance -TargetFqdn $SourceFqdn
 
     return @{
-        RpcPassed = $rpcPassed
-        SmbPassed = $smbPassed
+        DnsPassed  = $dnsPassed
+        RpcPassed  = $rpcPassed
+        SmbPassed  = $smbPassed
+        LdapPassed = $ldapPassed
     }
 }
 
@@ -524,7 +1121,7 @@ function Test-RpcHighPortConnectivity {
 }
 
 function Test-PSPsidHistoryConnectivity {
-    $fqdn = Read-Host "Enter the FQDN of the Target PDCe Server:"
+    $fqdn = Read-Host "Enter the FQDN of the Target PDCe Server"
 
     # DNS test
     try {
@@ -554,244 +1151,190 @@ function Test-PSPsidHistoryConnectivity {
 function Get-SourceAccountPermissions {
     $username = Read-Host "Please type the username of the SOURCE PSP service account (DOMAIN\Username or UserPrincipalName user@domain.com), or ENTER to skip"
     if ([string]::IsNullOrWhiteSpace($username)) {
-        Write-Host "Account Permissions: SKIPPED" -ForegroundColor Yellow
-        return "Skipped"
+        Write-Host "Source Account Permissions: SKIPPED" -ForegroundColor Yellow
+        return @{ Permissions = "Skipped"; ProtectedUsers = "Skipped" }
     }
 
     try {
-        # Accept either DOMAIN\Username or user@domain.com (UPN)
-        $server      = $null
-        $domainToken = $null
-        $user        = $null
-
-        if ($username -match '\\') {
-            # DOMAIN\Username
-            $parts = $username -split '\\', 2
-            if ($parts.Length -ne 2 -or [string]::IsNullOrWhiteSpace($parts[0]) -or [string]::IsNullOrWhiteSpace($parts[1])) {
-                throw "Invalid format. Expected DOMAIN\Username or user@domain.com."
-            }
-
-            $domainToken = $parts[0]
-            $sam         = $parts[1]
-            $server      = Resolve-DomainServer -DomainToken $domainToken
-
-            # For DOMAIN\Username, -Identity with sAMAccountName is reliable
-            $user = Get-ADUser -Identity $sam -Server $server -ErrorAction Stop
-        }
-        elseif ($username -match '@') {
-            # user@domain.com (UPN)
-            $parts = $username -split '@', 2
-            if ($parts.Length -ne 2 -or [string]::IsNullOrWhiteSpace($parts[0]) -or [string]::IsNullOrWhiteSpace($parts[1])) {
-                throw "Invalid format. Expected DOMAIN\Username or user@domain.com."
-            }
-
-            $domainToken = $parts[1] # UPN suffix
-            $server      = Resolve-DomainServer -DomainToken $domainToken
-
-            # NOTE: -Identity does NOT reliably resolve UPN. Use a filter query instead.
-            $safeUpn = $username.Replace("'", "''")
-            $user = Get-ADUser -Filter "UserPrincipalName -eq '$safeUpn'" -Server $server -ErrorAction Stop
-
-            if (-not $user) {
-                throw "Cannot find an AD user with userPrincipalName '$username' on server '$server'."
-            }
-            if ($user.Count -gt 1) {
-                throw "Multiple AD users matched userPrincipalName '$username' on server '$server'."
-            }
-        }
-        else {
+        if (($username -notmatch '\\') -and ($username -notmatch '@')) {
             throw "Invalid format. Expected DOMAIN\Username or user@domain.com."
         }
 
-        $sid = $user.SID.Value
+        # Resolve the account to a SID over the trust (LSA translation,
+        # falling back to a direct LDAP read against the account's own
+        # domain) instead of Get-ADUser, so this does not hard-fail the
+        # whole check the moment ADWS to the account's home domain is
+        # unreachable - Test-ProtectedUsersGroup / Get-UserTransitiveSids
+        # below already degrade gracefully to "Unknown" on their own.
+        $sid = Resolve-AccountSid -Account $username
 
-        # Look up well-known privileged groups by SID rather than name. Group
-        # sAMAccountNames may be localized in non-English domains, so name-based
-        # lookups can fail. Well-known SIDs are language-independent.
-        #   RID 512 = Domain Admins
-        #   RID 519 = Enterprise Admins (forest root domain only)
-        #   S-1-5-32-544 = BUILTIN\Administrators (fixed, not domain-scoped)
-        $domainObj = Get-ADDomain -Server $server -ErrorAction Stop
-        $domainSid = $domainObj.DomainSID.Value
-        $wellKnownGroupSids = @(
-            "$domainSid-512",
-            "$domainSid-519",
-            "S-1-5-32-544"
-        )
+        $domainToken = $null
+        if     ($username -match '\\') { $domainToken = ($username -split '\\', 2)[0] }
+        elseif ($username -match '@')  { $domainToken = ($username -split '@', 2)[1] }
+        $server = Resolve-DomainServer -DomainToken $domainToken
 
-        $isAdmin = $false
-        foreach ($groupSid in $wellKnownGroupSids) {
-            try {
-                $members = Get-ADGroupMember -Identity $groupSid -Server $server -Recursive -ErrorAction Stop |
-                    Select-Object -ExpandProperty SID | Select-Object -ExpandProperty Value
-                if ($members -contains $sid) { $isAdmin = $true; break }
-            }
-            catch { }
+        # Protected Users check (tri-state: Passed / Failed / Unknown)
+        $protectedUsersStatus = Test-ProtectedUsersGroup -Sid $sid -Server $server
+
+        # Ask the helper for the FACT of privileged-group membership
+        # (Yes / No / Unknown), then apply the ADMT semantics here:
+        #   Yes     -> Passed (privileged membership is the documented
+        #              source-side ADMT/Quest ODM prereq for sidHistory).
+        #   No      -> Failed (source side has no ACL-based fallback).
+        #   Unknown -> Unknown (fail-safe; do not flag compatibility).
+        $userSidSet = Get-UserTransitiveSids -Sid $sid -Server $server
+        $privStatus = Test-PrivilegedGroupMembershipBySid `
+            -UserSidSet $userSidSet `
+            -Server $server `
+            -RoleLabel "Source"
+
+        $permissionsStatus = "Unknown"
+        if ($privStatus -eq "Yes") {
+            Write-Host "Source Account Permissions: PASSED (account is a member of a privileged group)" -ForegroundColor Green
+            $permissionsStatus = "Passed"
+        }
+        elseif ($privStatus -eq "No") {
+            Write-Host "Source Account Permissions: FAILED (account is NOT a member of Domain Admins, Enterprise Admins, or Administrators; ADMT requires one of these for source-side sidHistory migration)" -ForegroundColor Red
+            $permissionsStatus = "Failed"
+        }
+        else {
+            Write-Host "Source Account Permissions: UNKNOWN (could not query AD to verify group membership)" -ForegroundColor Yellow
+            $permissionsStatus = "Unknown"
         }
 
-        if ($isAdmin) {
-            Write-Host "Account Permissions: PASSED" -ForegroundColor Green
-            return "Passed"
-        }
-
-        Write-Host "Account Permissions: FAILED" -ForegroundColor Red
-        return "Failed"
+        return @{ Permissions = $permissionsStatus; ProtectedUsers = $protectedUsersStatus }
     }
     catch {
-        Write-Host "Account Permissions: FAILED" -ForegroundColor Red
+        Write-Host "Source Account Permissions: FAILED" -ForegroundColor Red
         Write-Host "Error checking account permissions: $($_.Exception.Message)" -ForegroundColor Red
-        return "Failed"
+        return @{ Permissions = "Failed"; ProtectedUsers = "Failed" }
     }
 }
 function Get-TargetAccountPermissions {
     $username = Read-Host "Please type the username of the TARGET PSP service account (DOMAIN\Username or UserPrincipalName user@domain.com), or ENTER to skip"
     if ([string]::IsNullOrWhiteSpace($username)) {
-        Write-Host "Account Permissions: SKIPPED" -ForegroundColor Yellow
+        Write-Host "Target Account Permissions: SKIPPED" -ForegroundColor Yellow
         Write-Host "Service Account SAM/UPN test: SKIPPED" -ForegroundColor Yellow
-        return @{ Permissions = "Skipped"; SamUpn = "Skipped" }
+        return @{ Permissions = "Skipped"; SamUpn = "Skipped"; ProtectedUsers = "Skipped" }
     }
 
     try {
-        # Accept either DOMAIN\Username or user@domain.com (UPN)
-        $server      = $null
-        $domainToken = $null
-        $user        = $null
-
-        if ($username -match '\\') {
-            # DOMAIN\Username
-            $parts = $username -split '\\', 2
-            if ($parts.Length -ne 2 -or [string]::IsNullOrWhiteSpace($parts[0]) -or [string]::IsNullOrWhiteSpace($parts[1])) {
-                throw "Invalid format. Expected DOMAIN\Username or user@domain.com."
-            }
-
-            $domainToken = $parts[0]
-            $sam         = $parts[1]
-            $server      = Resolve-DomainServer -DomainToken $domainToken
-
-            # For DOMAIN\Username, -Identity with sAMAccountName is reliable
-            $user = Get-ADUser -Identity $sam -Server $server -ErrorAction Stop -Properties userPrincipalName
-        }
-        elseif ($username -match '@') {
-            # user@domain.com (UPN)
-            $parts = $username -split '@', 2
-            if ($parts.Length -ne 2 -or [string]::IsNullOrWhiteSpace($parts[0]) -or [string]::IsNullOrWhiteSpace($parts[1])) {
-                throw "Invalid format. Expected DOMAIN\Username or user@domain.com."
-            }
-
-            $domainToken = $parts[1] # UPN suffix
-            $server      = Resolve-DomainServer -DomainToken $domainToken
-
-            # NOTE: -Identity does NOT reliably resolve UPN. Use a filter query instead.
-            $safeUpn = $username.Replace("'", "''")
-            $user = Get-ADUser -Filter "UserPrincipalName -eq '$safeUpn'" -Server $server -ErrorAction Stop -Properties userPrincipalName
-
-            if (-not $user) {
-                throw "Cannot find an AD user with userPrincipalName '$username' on server '$server'."
-            }
-            if ($user.Count -gt 1) {
-                throw "Multiple AD users matched userPrincipalName '$username' on server '$server'."
-            }
-        }
-        else {
+        if (($username -notmatch '\\') -and ($username -notmatch '@')) {
             throw "Invalid format. Expected DOMAIN\Username or user@domain.com."
         }
 
-        # --- Service Account SAM/UPN test ---
-        $upn = $user.userPrincipalName
-        $upnLeft = ""
-        if ($upn -match '^(.+)@') { $upnLeft = $matches[1] }
+        # Bind to the LOCAL (target) domain's DC so a cross-domain logon does
+        # not misdirect the target-side authorization checks below to the
+        # (possibly unreachable) user domain.
+        $targetServer = Get-LocalDomainServer
 
-        $samUpnPassed = $user.sAMAccountName -eq $upnLeft
-        if ($samUpnPassed) {
-            Write-Host "Service Account SAM/UPN test: PASSED" -ForegroundColor Green
-        }
-        else {
-            Write-Host "Service Account SAM/UPN test: FAILED" -ForegroundColor Red
-            Write-Host "The sAMAccountName must match the left part of the userPrincipalName value for the service account." -ForegroundColor Red
-        }
+        # Resolve the SID over the trust regardless of the account's home
+        # domain (LSA translation, falling back to a direct LDAP read
+        # against the account's own domain) instead of Get-ADUser, so this
+        # does not hard-fail the whole check the moment ADWS to the
+        # account's home domain is unreachable.
+        $sid = Resolve-AccountSid -Account $username
 
-        $sid = $user.SID.Value
+        $domainToken = $null
+        if     ($username -match '\\') { $domainToken = ($username -split '\\', 2)[0] }
+        elseif ($username -match '@')  { $domainToken = ($username -split '@', 2)[1] }
+        $homeServer = if ($domainToken) { Resolve-DomainServer -DomainToken $domainToken } else { $targetServer }
 
-        # Get user's group SIDs (from the domain you queried the user from)
-        $groupSids = Get-ADPrincipalGroupMembership -Identity $user -Server $server |
-            Select-Object -ExpandProperty SID | Select-Object -ExpandProperty Value
+        # --- Service Account SAM/UPN test (best-effort) ---
+        # Reading sAMAccountName/UPN requires reaching the account's HOME
+        # domain. Attempt it; if unreachable (e.g. foreign account, ADWS
+        # blocked) report a Warning rather than a hard failure, so an
+        # unrelated attribute-read hiccup does not mask the SID-based (and
+        # therefore reliable) authorization checks below.
+        $samUpn = "Warning"
+        try {
+            $user = Get-ADUser -Identity $sid -Server $homeServer -Properties userPrincipalName,sAMAccountName -ErrorAction Stop
+            $upnLeft = ""
+            if ($user.userPrincipalName -match '^(.+)@') { $upnLeft = $matches[1] }
 
-        $allSids = @($sid) + $groupSids
-
-        # Check membership in required groups in *current* target domain (where script is run).
-        # Look up by well-known SID rather than name, since group sAMAccountNames may be
-        # localized in non-English domains.
-        #   RID 512 = Domain Admins
-        #   RID 519 = Enterprise Admins (forest root domain only)
-        $targetDomain    = Get-ADDomain
-        $targetServer    = $targetDomain.DNSRoot
-        $targetDomainSid = $targetDomain.DomainSID.Value
-        $wellKnownGroupSids = @(
-            "$targetDomainSid-512",
-            "$targetDomainSid-519"
-        )
-
-        $isAdmin = $false
-        foreach ($groupSid in $wellKnownGroupSids) {
-            try {
-                $members = Get-ADGroupMember -Identity $groupSid -Server $targetServer -Recursive -ErrorAction Stop |
-                    Select-Object -ExpandProperty SID | Select-Object -ExpandProperty Value
-                if ($members -contains $sid) { $isAdmin = $true; break }
-            }
-            catch { }
-        }
-
-        $permissionsPassed = $false
-        if ($isAdmin) {
-            Write-Host "Account Permissions: PASSED" -ForegroundColor Green
-            $permissionsPassed = $true
-        }
-        else {
-            # Check for Migrate SID History (ExtendedRight GUID) or GenericAll on the domain root ACL
-            $domainDN       = (Get-ADDomain).DistinguishedName
-            $sidHistoryGuid = [Guid]"ba33815a-4f93-4c76-87f3-57574bff8109"
-            $acl            = Get-Acl "AD:$domainDN"
-
-            $hasPermission = $false
-            foreach ($access in $acl.Access) {
-                try {
-                    $identitySid = $access.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
-                    if (-not ($allSids -contains $identitySid)) { continue }
-                    if ($access.AccessControlType -ne 'Allow') { continue }
-
-                    $hasRight =
-                        (
-                            (($access.ActiveDirectoryRights -band [System.DirectoryServices.ActiveDirectoryRights]::ExtendedRight) -ne 0) -and
-                            ($access.ObjectType -eq $sidHistoryGuid)
-                        ) -or
-                        (
-                            (($access.ActiveDirectoryRights -band [System.DirectoryServices.ActiveDirectoryRights]::GenericAll) -ne 0)
-                        )
-
-                    if ($hasRight) { $hasPermission = $true; break }
-                }
-                catch { }
-            }
-
-            if ($hasPermission) {
-                Write-Host "Account Permissions: PASSED" -ForegroundColor Green
-                $permissionsPassed = $true
+            if ($user.sAMAccountName -eq $upnLeft) {
+                Write-Host "Service Account SAM/UPN test: PASSED" -ForegroundColor Green
+                $samUpn = "Passed"
             }
             else {
-                Write-Host "Account Permissions: FAILED" -ForegroundColor Red
+                Write-Host "Service Account SAM/UPN test: FAILED" -ForegroundColor Red
+                Write-Host "The sAMAccountName must match the left part of the userPrincipalName value for the service account." -ForegroundColor Red
+                $samUpn = "Failed"
             }
+        }
+        catch {
+            Write-Host "Service Account SAM/UPN test: WARNING (could not read account attributes)" -ForegroundColor Yellow
+            Write-Host "Unable to read sAMAccountName/UPN for '$username' (its home domain may be unreachable). Verify manually." -ForegroundColor Yellow
+            $samUpn = "Warning"
+        }
+
+        # Protected Users check (tri-state: Passed / Failed / Unknown) -
+        # evaluated in the account's OWN (home) domain, same as Source.
+        $protectedUsersStatus = Test-ProtectedUsersGroup -Sid $sid -Server $homeServer
+
+        # Build transitive SID set via tokenGroups (matches AD's own
+        # access-check evaluation). Fallback to -Recursive group
+        # membership; if both fail the ACL check will surface as Unknown.
+        $userSidSet = Get-UserTransitiveSids -Sid $sid -Server $homeServer
+
+        # Ask the helper for the FACT of privileged-group membership
+        # (Yes / No / Unknown) against the target domain (where the script
+        # is running). ADMT's DsAddSidHistory hard-codes a Domain Admins
+        # check on the target side, so privileged membership is the
+        # documented PASS condition here. If the account is not privileged,
+        # we fall through to the delegated Migrate-SID-History ACL check
+        # (least-privilege path), which is the only other supported route.
+        $privStatus = Test-PrivilegedGroupMembershipBySid `
+            -UserSidSet $userSidSet `
+            -Server $targetServer `
+            -RoleLabel "Target"
+
+        # Privileged membership short-circuits to Passed; no need to read
+        # the ACL (privileged principals implicitly hold the right).
+        if ($privStatus -eq "Yes") {
+            Write-Host "Target Account Permissions: PASSED (privileged group member)" -ForegroundColor Green
+            return @{
+                Permissions    = "Passed"
+                SamUpn         = $samUpn
+                ProtectedUsers = $protectedUsersStatus
+            }
+        }
+
+        # Not privileged (or the privileged-group check was Unknown):
+        # check the ACL on the domain root for the Migrate-SID-History
+        # extended right or GenericAll. Uses the same tokenGroups-based
+        # transitive SID set, so nested-group delegation is detected too.
+        $aclStatus = Test-MigrateSidHistoryAcl `
+            -UserSidSet $userSidSet `
+            -Server $targetServer
+
+        $permissionsStatus = "Failed"
+        if ($aclStatus -eq "Passed") {
+            Write-Host "Target Account Permissions: PASSED (has delegated Migrate-SID-History right on target domain root)" -ForegroundColor Green
+            $permissionsStatus = "Passed"
+        }
+        elseif ($privStatus -eq "Unknown" -or $aclStatus -eq "Unknown") {
+            Write-Host "Target Account Permissions: UNKNOWN (could not fully verify authorization paths)" -ForegroundColor Yellow
+            $permissionsStatus = "Unknown"
+        }
+        else {
+            # Both the privileged-group check (No) and the ACL check (Failed)
+            # ran to completion and neither authorization path is present.
+            Write-Host "Target Account Permissions: FAILED (not a privileged group member AND no delegated Migrate-SID-History right)" -ForegroundColor Red
+            $permissionsStatus = "Failed"
         }
 
         return @{
-            Permissions = $(if ($permissionsPassed) { "Passed" } else { "Failed" })
-            SamUpn      = $(if ($samUpnPassed)      { "Passed" } else { "Failed" })
+            Permissions    = $permissionsStatus
+            SamUpn         = $samUpn
+            ProtectedUsers = $protectedUsersStatus
         }
     }
     catch {
-        Write-Host "Account Permissions: FAILED" -ForegroundColor Red
+        Write-Host "Target Account Permissions: FAILED" -ForegroundColor Red
         Write-Host "Service Account SAM/UPN test: FAILED" -ForegroundColor Red
         Write-Host "Error checking account permissions: $($_.Exception.Message)" -ForegroundColor Red
-        return @{ Permissions = "Failed"; SamUpn = "Failed" }
+        return @{ Permissions = "Failed"; SamUpn = "Failed"; ProtectedUsers = "Failed" }
     }
 }
 
@@ -963,21 +1506,52 @@ function Display-Summary {
     }
     $maxLength += 2
 
-    $border = "+" + ("-" * ($maxLength + 8)) + "+"
+    $border = "+" + ("-" * ($maxLength + 10)) + "+"
     Write-Host ""
     Write-Host "Summary" -ForegroundColor Green
     Write-Host $border -ForegroundColor Green
 
     foreach ($key in $results.Keys) {
-        $status =
-            if ($results[$key] -eq "Passed") { "PASSED" }
-            elseif ($results[$key] -eq "Failed") { "FAILED" }
-            elseif ($results[$key] -eq "Skipped") { "SKIPPED" }
-            else { if ($results[$key]) { "PASSED" } else { "FAILED" } }
+        $val = $results[$key]
+        $note = ""
 
-        $color = if ($status -eq "PASSED") { "Green" } elseif ($status -eq "FAILED") { "Red" } else { "Yellow" }
+        # Support hashtable entries with Value + Note
+        if ($val -is [hashtable] -and $val.ContainsKey("Value")) {
+            $note = $val.Note
+            $val = $val.Value
+        }
+
+        $status =
+            if ($val -eq "Passed") { "PASSED" }
+            elseif ($val -eq "Failed") { "FAILED" }
+            elseif ($val -eq "Skipped") { "SKIPPED" }
+            elseif ($val -eq "Warning") { "WARNING" }
+            elseif ($val -eq "Unknown") { "UNKNOWN" }
+            else { if ($val) { "PASSED" } else { "FAILED" } }
+
+        $tag = switch ($status) {
+            "PASSED"  { "[+]" }
+            "FAILED"  { "[-]" }
+            "WARNING" { "[!]" }
+            "UNKNOWN" { "[!]" }
+            "SKIPPED" { "[!]" }
+            default   { "[*]" }
+        }
+        $color = switch ($status) {
+            "PASSED"  { "Green" }
+            "FAILED"  { "Red" }
+            "WARNING" { "Yellow" }
+            "UNKNOWN" { "Yellow" }
+            default   { "Yellow" }
+        }
         $paddedKey = $key.PadRight($maxLength)
-        Write-Host "| $paddedKey| $status" -ForegroundColor $color
+        Write-Host "| $tag $paddedKey| $status" -ForegroundColor $color -NoNewline
+        if ($note -and $note -ne "") {
+            Write-Host "  $note" -ForegroundColor Yellow
+        }
+        else {
+            Write-Host ""
+        }
     }
 
     Write-Host $border -ForegroundColor Green
@@ -1004,14 +1578,17 @@ do {
             Write-Host "PSP Server or Remote Agent tests" -ForegroundColor Green
             Write-Host ("=" * 60) -ForegroundColor Green
 
-            $fqdn = Read-Host "Enter the FQDN of the Target PDCe Server:"
+            # Windows Server 2025 + Workgroup detection on the PSP server
+            $pspWorkgroup2025Passed = Get-PSPWorkgroupServer2025Check
+
+            $fqdn = Read-Host "Enter the FQDN of the Target PDCe Server"
             $profile = Test-AdConnectivityProfile -TargetFqdn $fqdn
 
             $rpcHighPassed = Test-RpcHighPortConnectivity -SourceFqdn $fqdn
 
             $summaryResults = [ordered]@{
+                "Server 2025 / Workgroup Check" = $pspWorkgroup2025Passed
                 "DNS Test"                     = $profile.DnsPassed
-                "Kerberos Test (TCP 88)"        = $profile.Kerberos88
                 "LDAP Test (TCP 389)"           = $profile.Ldap389
                 "LDAPS Test (TCP 636)"          = $profile.Ldaps636
                 "RPC Endpoint Test (TCP 135)"   = $profile.Rpc135
@@ -1030,26 +1607,32 @@ do {
 
             $pdcPassed    = Get-PDCeRole
             $sourceFqdn   = Read-Host "Enter the FQDN of the SOURCE PDC Emulator"
-            $connectivity = Test-PSPTGTIDHistoryConnectivity -SourceFqdn $sourceFqdn
-            $rpcPassed    = $connectivity.RpcPassed
-            $smbPassed    = $connectivity.SmbPassed
+            $connectivity  = Test-PSPTGTIDHistoryConnectivity -SourceFqdn $sourceFqdn
+            $srcDnsPassed  = $connectivity.DnsPassed
+            $rpcPassed     = $connectivity.RpcPassed
+            $smbPassed     = $connectivity.SmbPassed
+            $srcLdapPassed = $connectivity.LdapPassed
 
             $rpcHighPassed = Test-RpcHighPortConnectivity -SourceFqdn $sourceFqdn
 
-            $accountResults     = Get-TargetAccountPermissions
-            $accountPermissions = $accountResults.Permissions
-            $samUpn             = $accountResults.SamUpn
+            $accountResults       = Get-TargetAccountPermissions
+            $accountPermissions   = $accountResults.Permissions
+            $samUpn               = $accountResults.SamUpn
+            $targetProtectedUsers = $accountResults.ProtectedUsers
 
             Write-Host ("=" * 60) -ForegroundColor Green
             $auditPassed = Get-ADAuditPolicies
 
             $summaryResults = [ordered]@{
                 "PDCe Test"                    = $pdcPassed
+                "Source DNS Test"               = $srcDnsPassed
                 "RPC Endpoint Test (TCP 135)"   = $rpcPassed
                 "SMB Test (TCP 445)"            = $smbPassed
+                "LDAP Test (TCP 389)"           = $srcLdapPassed
                 "RPC High Port Test"            = $rpcHighPassed
                 "Account Permissions"           = $accountPermissions
                 "Service Account SAM/UPN test"  = $samUpn
+                "Protected Users Check"         = $targetProtectedUsers
                 "Audit Policy Test"             = $auditPassed
             }
 
@@ -1064,16 +1647,19 @@ do {
 
             $pdcPassed          = Get-PDCeRole
             $groupPassed        = Get-SourceGroupCheck
-            $tcpipPassed        = Get-TcpipClientSupport
-            $accountPermissions = Get-SourceAccountPermissions
+            $tcpipResult        = Get-TcpipClientSupport
+            $accountResult      = Get-SourceAccountPermissions
+            $accountPermissions = $accountResult.Permissions
+            $sourceProtectedUsers = $accountResult.ProtectedUsers
             $auditPassed        = Get-ADAuditPolicies
 
             $summaryResults = [ordered]@{
                 "Group Check"                  = $groupPassed
                 "Account Permissions"          = $accountPermissions
+                "Protected Users Check"        = $sourceProtectedUsers
                 "Audit Policy Test"            = $auditPassed
                 "PDCe Test"                    = $pdcPassed
-                "TcpipClientSupport Test"      = $tcpipPassed
+                "TcpipClientSupport Test"      = @{ Value = $tcpipResult.Passed; Note = $tcpipResult.Note }
             }
 
             Display-Summary -results $summaryResults
