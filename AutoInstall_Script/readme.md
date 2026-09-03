@@ -33,7 +33,7 @@ This script is intended for new PowerSyncPro installations on a dedicated Window
 
 ## Requirements
 
-- **Windows Server 2016 or newer** (workstation OS is not supported)
+- **Windows Server 2019 or newer** (workstation OS is not supported)
 - **Run as Administrator** (only `-PrepareOffline` may run unelevated)
 - Internet access to download components from Microsoft and PowerSyncPro — or a prepared offline bundle (see Offline Installation)
 - **Ports 80 and 443 open** to the Internet (80 required for Let's Encrypt HTTP-01 challenge; 443 for PSP agent and UI access)
@@ -236,7 +236,7 @@ C:\Scripts\Cert-Puller_PoshACME.ps1 -Domain "psp.company.com" -ContactEmail "adm
 
 ## Limitations
 
-- **Windows Server 2016 or newer is required.** The script will exit if run on a workstation OS or a Server version older than 2016.
+- **Windows Server 2019 or newer is required.** The script will exit if run on a workstation OS or a Server version older than 2019 (SQL Server 2025 Express does not support them). Older servers require a manual PowerSyncPro installation.
 - **Existing IIS configurations may be modified.** The script writes a custom `web.config` to `C:\inetpub\wwwroot`. If IIS is already in use for another purpose on this server, do not use this script.
 - **A reboot is required after installation** for TLS hardening registry changes to take effect.
 - **`-PreReqOnly` and `-ReverseProxyOnly` cannot be used together** (this includes the `-CompletionOnly` alias).
