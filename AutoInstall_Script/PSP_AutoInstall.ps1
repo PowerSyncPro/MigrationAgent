@@ -24,7 +24,7 @@
 .NOTES
     Date            August/2026
     Disclaimer:     This script is community driven and provided 'AS IS'. No warrantee is provided either expressed or implied. Declaration Software Ltd cannot be held responsible for any misuse of the script.
-    Version: 1.0
+    Version: 1.1
     Updated : 9th January, 2026 - Added logic to handle installing with existing SQL instances on system, SQL Express 2025, fixed a bug where VC++ install would cause script failure. JRR
     Updated : 20th January, 2026 - Added logic to split the script in half and allow for PreReqOnly and Completion only modes.
     Updated : 3rd February, 2026 - Added logic to handle a headless flag.  Internal use only. - JRR
@@ -39,6 +39,7 @@
     Updated : 13th August, 2026 - Added an Existing certificate type that binds a certificate already in the LocalMachine store, defaulting to the one bound to 443. Consolidated the four certificate-apply paths into Set-PspCertificate. - JRR
     Updated : 17th August, 2026 - Fixed offline installs from bundles built without -IncludeSSMS: the missing optional SSMS asset killed the install after SQL instead of being skipped. - JRR
     Updated : 17th August, 2026 - All downloads now carry timeouts (PS 5.1 defaults to waiting forever, hanging the installer when a URL such as GitHub is firewalled). Hosts file update hardened: direct .NET I/O, retries on every failure, read-only attribute cleared. - JRR
+    Updated : 3rd September, 2026 - TLS 1.2 now enabled for the whole session at script start (Server 2016 PS 5.1 defaults to TLS 1.0, which Azure blob storage rejects). The script now requires Windows Server 2019 or newer and blocks older OS builds up front: SQL Server 2025 Express does not support them. - JRR
     Copyright (c) 2026 Declaration Software
 
 .PARAMETER PSPUrl
@@ -245,7 +246,7 @@ param (
 Set-StrictMode -Version Latest
 
 # General Variables
-$scriptVer = "v1.0"
+$scriptVer = "v1.1"
 
 $tempDir = "C:\Temp" # Temporary Directory for Downloads, etc.
 $LogPath = "C:\Temp\PSP_AutoInstall.txt" # Logging Location
@@ -3001,7 +3002,6 @@ function Resolve-IPv4A {
     return $result
 }
 function Get-PublicIPv4 {
-    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
     $endpoints = @(
         'https://api.ipify.org',
         'https://ifconfig.me/ip',
@@ -3186,13 +3186,14 @@ function Remove-FirewallRuleForPort {
         Warn "Firewall rule '$RuleName' not found."
     }
 }
-function Test-IsServer2016OrNewer {
+function Test-IsServer2019OrNewer {
     <#
     .SYNOPSIS
-        Checks if the machine is running Windows Server 2016 or later.
+        Checks if the machine is running Windows Server 2019 or later.
     .DESCRIPTION
         Returns $true only if the OS is a Windows Server edition AND the version
-        is 10.0 build 14393 (Server 2016) or newer.
+        is 10.0 build 17763 (Server 2019) or newer. SQL Server 2025 Express, a
+        PowerSyncPro prerequisite, does not support anything older.
         Prints the detected OS version before returning.
     #>
     try {
@@ -3209,11 +3210,11 @@ function Test-IsServer2016OrNewer {
         # Parse version
         $version = [version]$os.Version
 
-        # Windows Server 2016 is version 10.0, build 14393+
+        # Windows Server 2019 is version 10.0, build 17763+
         if ($version.Major -gt 10) {
             return $true
         }
-        elseif ($version.Major -eq 10 -and $version.Build -ge 14393) {
+        elseif ($version.Major -eq 10 -and $version.Build -ge 17763) {
             return $true
         }
         else {
@@ -4288,6 +4289,16 @@ Register-EngineEvent PowerShell.Exiting -Action {
 
 try{
     $ErrorActionPreference = "Stop"
+
+    # Legacy PS 5.1 sessions (e.g. old workstation images building offline bundles,
+    # or hardened servers with SchUseStrongCrypto forced off) default to an explicit
+    # Ssl3/Tls1.0 list, which Azure blob storage rejects. Add TLS 1.2 only when it is
+    # missing; leave SystemDefault alone so newer OSes keep negotiating TLS 1.3.
+    $sp = [Net.ServicePointManager]::SecurityProtocol
+    if ($sp -ne [Net.SecurityProtocolType]::SystemDefault -and -not ($sp -band [Net.SecurityProtocolType]::Tls12)) {
+        [Net.ServicePointManager]::SecurityProtocol = $sp -bor [Net.SecurityProtocolType]::Tls12
+    }
+
     $ExternalServerInUse = $false
 
     # Reverse-proxy state, resolved in the preflight below. Initialised here because
@@ -4508,8 +4519,8 @@ try{
     if ($ReverseProxyOnly) {
         Info "Running in reverse-proxy mode: configuring only the IIS proxy layer (no SQL, VC++, .NET Hosting Bundle, PSP MSI, PSP service account or SSMS)."
 
-        if (-not (Test-IsServer2016OrNewer)) {
-            Err "This operating system is not supported. Windows Server 2016 or newer is required."
+        if (-not (Test-IsServer2019OrNewer)) {
+            Err "This operating system is not supported. Windows Server 2019 or newer is required."
             exit 1
         }
         Ok "OS check passed - continuing reverse-proxy configuration..."
@@ -4589,11 +4600,11 @@ try{
             exit 1
         }
 
-        # Test if machine is a server - we shouldn't run on non-server OS and versions under 2016.
+        # Test if machine is a server - we shouldn't run on non-server OS and versions under 2019.
         Ok "PowerSyncPro Service is *not* present or running - continuing installation..."
 
-        if (-not (Test-IsServer2016OrNewer)) {
-            Err "This operating system is not supported. Windows Server 2016 or newer is required."
+        if (-not (Test-IsServer2019OrNewer)) {
+            Err "This operating system is not supported. Windows Server 2019 or newer is required."
             exit 1   # stops the script with an error code
         }
 
