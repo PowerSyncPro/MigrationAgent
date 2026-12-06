@@ -4,8 +4,9 @@
     IIS reverse proxy, TLS hardening and an HTTPS certificate.
 
 .DESCRIPTION
-    Installs PowerSyncPro end to end on a Windows Server: the .NET 8 Hosting Bundle,
-    VC++ Redistributables, SQL Server Express (or an existing local / external SQL
+    Installs PowerSyncPro end to end on a Windows Server: the ASP.NET Core Hosting
+    Bundle (.NET 8 or .NET 10, matched to the PowerSyncPro release), VC++
+    Redistributables, SQL Server Express (or an existing local / external SQL
     Server), SQL Server Management Studio, IIS with URL Rewrite and Application
     Request Routing configured as a reverse proxy in front of the Kestrel backend,
     the PowerSyncPro MSI itself, maintenance scripts, firewall rules, SCHANNEL/TLS
@@ -24,7 +25,7 @@
 .NOTES
     Date            August/2026
     Disclaimer:     This script is community driven and provided 'AS IS'. No warrantee is provided either expressed or implied. Declaration Software Ltd cannot be held responsible for any misuse of the script.
-    Version: 1.1
+    Version: 1.3
     Updated : 9th January, 2026 - Added logic to handle installing with existing SQL instances on system, SQL Express 2025, fixed a bug where VC++ install would cause script failure. JRR
     Updated : 20th January, 2026 - Added logic to split the script in half and allow for PreReqOnly and Completion only modes.
     Updated : 3rd February, 2026 - Added logic to handle a headless flag.  Internal use only. - JRR
@@ -40,12 +41,32 @@
     Updated : 17th August, 2026 - Fixed offline installs from bundles built without -IncludeSSMS: the missing optional SSMS asset killed the install after SQL instead of being skipped. - JRR
     Updated : 17th August, 2026 - All downloads now carry timeouts (PS 5.1 defaults to waiting forever, hanging the installer when a URL such as GitHub is firewalled). Hosts file update hardened: direct .NET I/O, retries on every failure, read-only attribute cleared. - JRR
     Updated : 3rd September, 2026 - TLS 1.2 now enabled for the whole session at script start (Server 2016 PS 5.1 defaults to TLS 1.0, which Azure blob storage rejects). The script now requires Windows Server 2019 or newer and blocks older OS builds up front: SQL Server 2025 Express does not support them. - JRR
+    Updated : 7th October, 2026 - PowerSyncPro 3.4 targets .NET 10 (3.3 and earlier target .NET 8, and the .NET host never rolls forward across majors). The PSP MSI is now obtained before the prerequisites and its ProductVersion selects the ASP.NET Core Hosting Bundle to install; -DotNetMajor overrides the choice. -PrepareOffline bundles the matching runtime and records it in the manifest; -InstallOffline refuses an MSI that needs a runtime the bundle does not carry. - JRR
+    Updated : 20th October, 2026 - Scaffolding (disabled) to pass the initial admin password to the PowerSyncPro MSI once it supports it. - JRR
+    Updated : 23rd October, 2026 - A LetsEncrypt request that does not produce a certificate is now reported as a certificate failure, with the troubleshooting steps and retry command, instead of as a completed install. The weekly renewal task is still registered so it can retry. - JRR
+    Updated : 23rd October, 2026 - Re-running the script (for example to change the certificate) keeps the client addresses already allowed in web.config, such as those added with WebConfig_Editor.ps1, and backs up the previous web.config to C:\Temp. - JRR
+    Updated : 26th October, 2026 - -ReverseProxyOnly on a server this script already configured reuses its hostname, so renewing or replacing the certificate does not ask for it (and a LetsEncrypt renewal reuses its e-mail). New -Hostname sets the name explicitly. Switching away from LetsEncrypt offers to remove its renewal task, once the new certificate is in place. The Marketplace placeholder hostname is never treated as a previous configuration. - JRR
+    Updated : 26th October, 2026 - A full install now hands the PowerSyncPro MSI a random initial admin password in PSP_INITIAL_ADMIN_PASSWORD, when the MSI declares that property (3.4.26296 and later). Older MSIs keep installing with the default password. - JRR
+    Updated : 28th October, 2026 - Started from PowerShell 7, the script now re-runs itself in Windows PowerShell 5.1 with the same parameters (the IIS:\ provider drive it binds HTTPS with does not exist under PowerShell 7). BYOC reads the PFX with a constructor that also works on PowerShell 7, and no longer persists the PFX key just to read its names. - JRR
+    Updated : 28th October, 2026 - Fixed LetsEncrypt reporting "The property 'Unicode' cannot be found" and exiting after the certificate was issued, on servers holding a certificate with no readable DNS names (Azure VMs do). Certificate names are now read through one helper that tolerates these, and the Existing list reads Server Authentication from the certificate's EKU extension directly. The admin login line in the completion notice is highlighted and set apart. - JRR
+    Updated : 2nd November, 2026 - A generated admin password is no longer written to disk. It is shown once on the console only (not in the installation log, so not in the Marketplace desktop ReadMe), and the operator must type COPIED to confirm they have saved it; the prompt and taskbar button flash until they do, then the screen is cleared. - JRR
+    Updated : 3rd November, 2026 - Added -CheckPreReq, a read-only check of the server against the PowerSyncPro prerequisites (replaces CheckPSPServerPrerequisites.ps1), including SQL Server on another server via -SqlServer. Installing IIS now also adds Static Content, HTTP Errors, Default Document and HTTP Logging when IIS was already installed without them (without Static Content the LetsEncrypt challenge failed with HTTP 500.21). - JRR
+    Updated : 5th November, 2026 - PowerSyncPro installed outside the default folder is now found: appsettings.json is located from the PowerSyncPro service (or the installed-programs list) instead of assuming C:\Program Files\PowerSyncPro, so -ReverseProxyOnly, -CheckPreReq and the certificate steps work with a custom install folder (it previously reported PowerSyncPro as not installed and offered a standalone proxy). Unknown parameters are now rejected instead of being silently ignored. A failed .NET Hosting Bundle install now stops the run with its exit code and log (it waits and retries if another install is in progress) instead of failing later in the PowerSyncPro MSI. The completion notice reminds you to create the Migration Agent certificate and Pre-Shared Key in the PowerSyncPro portal, and reports the default admin password when the MSI did not take a generated one. -CheckPreReq assumes the current release (.NET 10) when the PowerSyncPro version is unknown. - JRR
     Copyright (c) 2026 Declaration Software
 
 .PARAMETER PSPUrl
     URL the PowerSyncPro MSI is downloaded from. Also accepts a local file path
     (e.g. C:\Temp\PowerSyncProInstaller.msi) to install a specific version. In
     offline mode a local path is honored and a URL falls back to the bundled MSI.
+
+.PARAMETER DotNetMajor
+    Major version of the ASP.NET Core Hosting Bundle to install (8 or 10). Normally
+    omitted: the script reads the ProductVersion of the PowerSyncPro MSI and installs
+    the runtime that release requires (3.4 and later = .NET 10, earlier = .NET 8).
+    Use it to force a runtime when the MSI cannot be obtained or inspected, or when
+    a new PowerSyncPro release is ahead of the script's mapping. With -PrepareOffline
+    it selects the runtime placed in the bundle. In offline installs the choice must
+    match the runtime the bundle carries.
 
 .PARAMETER PSPServiceUser
     Optional service account the PowerSyncPro service runs as, e.g. DOMAIN\User or
@@ -131,6 +152,41 @@
     localhost-allowed behaviour instead. A proxy in front of a LOCAL PowerSyncPro
     is never locked down, so this has no effect there.
 
+.PARAMETER Hostname
+    The public FQDN this server answers on, e.g. psp.company.com. The certificate
+    steps use it instead of asking for a hostname. Optional: when -ReverseProxyOnly
+    is run on a server this script has already configured, the hostname is read
+    from the existing configuration, so renewing a certificate does not ask for it.
+    Pass -Hostname to use a different name. If the chosen certificate does not
+    cover the name, the script says so and asks which name to use. Not valid with
+    -PreReqOnly or -PrepareOffline.
+
+.PARAMETER CheckPreReq
+    Check this server against the PowerSyncPro prerequisites and report the result,
+    for example before installing PowerSyncPro by hand. Installs and changes nothing.
+    Reports processors, memory, disks, domain membership and pending restarts, and
+    checks: Windows Server 2019 or newer; the ASP.NET Core runtime the PowerSyncPro
+    version needs (taken from -DotNetMajor, the installed PowerSyncPro, a local MSI
+    given with -PSPUrl, or the MSI -PreReqOnly leaves in C:\Temp; with none of these,
+    the current release, .NET 10, is assumed); the Visual C++
+    Redistributable; SQL Server, either on this server or on another server (see
+    -SqlServer), including whether the current account can create databases; SSMS;
+    IIS, URL Rewrite and Application Request Routing; the PowerSyncPro backend ports
+    (read from appsettings.json when PowerSyncPro is already installed, unless
+    -KestrelHttpPort / -KestrelHttpsPort are given) and ports 80/443; Windows Firewall rules; LDAP/LDAPS to domain controllers; and
+    HTTPS to Microsoft 365. Prompts for a remote SQL Server when none is found locally,
+    and asks whether to test domain controllers (the server's own domain, plus any
+    entered). Ends with a per-area summary and a verdict: READY, READY WITH WARNINGS
+    or NOT READY. Exits 1 if any check fails, else 0.
+    Run -PreReqOnly to install what is missing. Can be combined only with -PSPUrl,
+    -DotNetMajor, -KestrelHttpPort, -KestrelHttpsPort and -SqlServer.
+
+.PARAMETER SqlServer
+    With -CheckPreReq: the SQL Server PowerSyncPro will use when it is on another
+    server, as host, host\instance or host,port (e.g. sql01.corp.local\PSP). The check
+    tests the network path and signs in as the current account to read the version
+    and confirm it can create databases. Only valid with -CheckPreReq.
+
 .EXAMPLE
     .\PSP_AutoInstall.ps1
 
@@ -150,6 +206,18 @@
     MSI by hand afterwards, then run -ReverseProxyOnly to finish.
 
 .EXAMPLE
+    .\PSP_AutoInstall.ps1 -CheckPreReq
+
+    Check whether this server meets the PowerSyncPro prerequisites, without
+    installing anything. Useful before installing the PowerSyncPro MSI by hand.
+
+.EXAMPLE
+    .\PSP_AutoInstall.ps1 -CheckPreReq -SqlServer sql01.corp.local\PSP
+
+    The same check, for a server whose PowerSyncPro database will be on another
+    SQL Server.
+
+.EXAMPLE
     .\PSP_AutoInstall.ps1 -ReverseProxyOnly
 
     Configure the reverse proxy, hardening and certificate for a PowerSyncPro
@@ -162,6 +230,13 @@
     Build a standalone reverse proxy on this server in front of PowerSyncPro
     running on another server. The admin site is locked down by default; add
     -NoLockAdmin to keep the localhost allow.
+
+.EXAMPLE
+    .\PSP_AutoInstall.ps1 -ReverseProxyOnly
+
+    On a server this script has already set up, replace or renew the certificate.
+    The existing hostname and allowed client addresses are kept; only the
+    certificate type (and, for a PFX, the file and password) is asked for.
 
 .EXAMPLE
     .\PSP_AutoInstall.ps1 -PrepareOffline -OfflinePath C:\PSP_Offline -IncludeSSMS
@@ -186,6 +261,13 @@
 param (
     # PSP MSI download URL, or a local .msi path to pin a version.
     [string]$PSPUrl = "https://downloads.powersyncpro.com/current/PowerSyncProInstaller.msi",
+
+    # ASP.NET Core Hosting Bundle major to install (8 or 10). 0 = decide from the PSP MSI version.
+    [ValidateScript({
+        if ($_ -eq 0 -or $_ -ge 8) { $true }
+        else { throw "DotNetMajor must be 0 (automatic) or a .NET major version of 8 or higher, e.g. 8 or 10." }
+    })]
+    [int]$DotNetMajor = 0,
 
     # Optional service account (DOMAIN\User or .\LocalUser); LocalSystem when omitted.
     [string]$PSPServiceUser = $null,
@@ -240,16 +322,68 @@ param (
     [string]$PSPBackendUrl,
 
     # Opt out of the standalone-proxy admin lockdown (remote backend only).
-    [switch]$NoLockAdmin = $false
+    [switch]$NoLockAdmin = $false,
+
+    # Public FQDN for the certificate steps; skips the hostname prompts. Detected on re-runs.
+    [ValidatePattern('^(?=.{1,253}$)(?!-)([A-Za-z0-9-]{1,63}(?<!-)\.)+[A-Za-z]{2,63}$')]
+    [string]$Hostname,
+
+    # Report whether this server meets the PowerSyncPro prerequisites; installs nothing.
+    [switch]$CheckPreReq = $false,
+
+    # With -CheckPreReq: SQL Server on another server (host, host\instance or host,port).
+    [string]$SqlServer
 )
+
+# The param block has no [CmdletBinding()], so PowerShell does not reject unknown named
+# arguments; it puts them in $args. Reject them here (before the PowerShell 7 relaunch,
+# which would drop them), so a mistyped parameter fails loudly instead of being ignored.
+if ($args.Count) {
+    Write-Host ("[-] Unknown parameter(s): {0}. Run Get-Help .\PSP_AutoInstall.ps1 -Detailed for the valid parameters." -f ($args -join ' ')) -ForegroundColor Red
+    exit 1
+}
+
+# The script targets Windows PowerShell 5.1. Under PowerShell 7 the IIS provider drive
+# (IIS:\) used for the HTTPS binding does not exist (WebAdministration only loads through
+# a compatibility session) and X509Certificate2.Import throws, so re-run in Windows
+# PowerShell with the same parameters. Skipped when dot-sourced (functions only).
+if ($PSVersionTable.PSEdition -eq 'Core' -and $MyInvocation.InvocationName -ne '.') {
+    $winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path $winPs)) {
+        Write-Host "[-] This script requires Windows PowerShell 5.1 ($winPs was not found)." -ForegroundColor Red
+        exit 1
+    }
+    $relaunchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
+    foreach ($p in $PSBoundParameters.GetEnumerator()) {
+        if ($p.Value -is [System.Management.Automation.SwitchParameter]) {
+            if ($p.Value.IsPresent) { $relaunchArgs += "-$($p.Key)" }
+        }
+        else {
+            $relaunchArgs += "-$($p.Key)"
+            $relaunchArgs += [string]$p.Value
+        }
+    }
+    Write-Host "[*] PowerShell $($PSVersionTable.PSVersion) detected; continuing in Windows PowerShell 5.1..." -ForegroundColor Cyan
+    & $winPs @relaunchArgs
+    exit $LASTEXITCODE
+}
 
 Set-StrictMode -Version Latest
 
 # General Variables
-$scriptVer = "v1.1"
+$scriptVer = "v1.3"
 
 $tempDir = "C:\Temp" # Temporary Directory for Downloads, etc.
 $LogPath = "C:\Temp\PSP_AutoInstall.txt" # Logging Location
+
+# PowerSyncPro portal admin password.
+$DefaultAdminPassword   = "123qwe"                    # admin password of a fresh MSI install
+# Initial admin password via the MSI. A full install hands the MSI a random password in the
+# property below, but only when the MSI declares it (PowerSyncPro 3.4.26296 and later; see
+# Test-MsiAcceptsProperty). Older MSIs install with the default password, which the completion
+# notice reports. $false turns the MSI route off.
+$UseMsiAdminPassword      = $true
+$MsiAdminPasswordProperty = "PSP_INITIAL_ADMIN_PASSWORD"
 
 # Web request timeouts. PowerShell 5.1's Invoke-WebRequest / Invoke-RestMethod default
 # to -TimeoutSec 0, which waits FOREVER - so a URL blackholed by a corporate firewall
@@ -258,9 +392,22 @@ $LogPath = "C:\Temp\PSP_AutoInstall.txt" # Logging Location
 $WebTimeoutSec      = 120   # metadata and small script fetches
 $DownloadTimeoutSec = 1800  # large payloads (hosting bundle, MSIs) on slow corporate links
 
-# .Net 8 Hosting Platform Variables
-# Meta Data URL, link to the latest .net releases in JSON
-$metadataUrl = "https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/8.0/releases.json"
+# .NET Hosting Bundle variables
+# Microsoft release metadata (JSON) per .NET major; {0} is the major version, e.g. 8 or 10.
+# Resolved into a concrete URL by Get-DotNetMetadataUrl once the required major is known.
+$DotNetMetadataUrlTemplate = "https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/{0}.0/releases.json"
+
+# Which ASP.NET Core Hosting Bundle each PowerSyncPro release needs. The .NET host only
+# rolls forward within a major (a net8.0 app will not start on a box that has only .NET 10,
+# and vice versa), so the runtime has to match the MSI being installed. Ordered newest
+# first: the first row whose MinPspVersion is <= the MSI ProductVersion wins, and the
+# last row is the floor for anything older. Extend this when PowerSyncPro moves runtime.
+#   3.4.x (runtimeconfig tfm net10.0) -> .NET 10
+#   3.3.x and earlier (tfm net8.0)    -> .NET 8
+$PspDotNetMap = @(
+    [PSCustomObject]@{ MinPspVersion = [version]'3.4'; DotNetMajor = 10 }
+    [PSCustomObject]@{ MinPspVersion = [version]'0.0'; DotNetMajor = 8  }
+)
 
 # VC Redistributable Variables
 $vcDownloadURL = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
@@ -300,16 +447,68 @@ $WebConfigScriptURL = "https://raw.githubusercontent.com/PowerSyncPro/MigrationA
 $WebConfigName = "web.config"
 $WebConfigFolder = "C:\inetpub\wwwroot"
 
+# Placeholder hostname the Azure Marketplace image is built with (see
+# marketplace-image-build\scripts\3-InstallPSPMSI.ps1). The image ships a web.config and
+# hosts entry for it, so it is never treated as a previous configuration: the first-boot
+# run must ask for the real hostname.
+$ImagePlaceholderHostname = "pspmktpl.local"
+
 # PowerSyncPro application configuration. Read to discover the Kestrel backend port on a
 # server where PowerSyncPro was installed by hand or upgraded, and updated with the
-# certificate subject once one is bound.
-$PspAppSettingsPath = "C:\Program Files\PowerSyncPro\appsettings.json"
+# certificate subject once one is bound. PowerSyncPro can be installed outside the default
+# folder, so the path is looked up (see Get-PspAppSettingsPath) and looked up again after
+# this script installs the MSI.
+$PspDefaultAppSettingsPath = "C:\Program Files\PowerSyncPro\appsettings.json"
+
+function Get-PspAppSettingsPath {
+    <#
+    .SYNOPSIS
+        Path of PowerSyncPro's appsettings.json, wherever PowerSyncPro is installed.
+    .DESCRIPTION
+        Tries, in order: the folder of the PowerSyncPro service executable; the
+        InstallLocation of a PowerSyncPro entry in the installed-programs list; the default
+        C:\Program Files\PowerSyncPro. The first folder that holds appsettings.json wins.
+        Returns the default path when none does, so callers report "not installed" as before.
+    #>
+    $folders = New-Object System.Collections.Generic.List[string]
+    try {
+        $svc = Get-CimInstance Win32_Service -Filter "Name='PowerSyncPro'" -ErrorAction Stop
+        if ($svc -and $svc.PathName) {
+            # Quoted: "C:\...\PowerSyncPro.exe" args. Unquoted: up to the first " -" or " /".
+            if ($svc.PathName -match '^\s*"([^"]+)"') { $exe = $Matches[1] }
+            else { $exe = ($svc.PathName -split '\s+(?=[-/])')[0].Trim() }
+            if ($exe) { $folders.Add((Split-Path -Path $exe -Parent)) }
+        }
+    }
+    catch { }
+    foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+        Get-ItemProperty -Path $key -ErrorAction SilentlyContinue |
+            Where-Object { $_.PSObject.Properties['DisplayName'] -and "$($_.DisplayName)" -like 'PowerSyncPro*' -and
+                           $_.PSObject.Properties['InstallLocation'] -and "$($_.InstallLocation)" } |
+            ForEach-Object { $folders.Add("$($_.InstallLocation)") }
+    }
+    foreach ($folder in $folders) {
+        $candidate = Join-Path $folder 'appsettings.json'
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    return $PspDefaultAppSettingsPath
+}
+
+$PspAppSettingsPath = Get-PspAppSettingsPath
 
 # Install Checks
-# .Net Version
+# .NET major(s) required for this run. Reassigned at runtime from the PSP MSI version
+# (see Resolve-PspDotNetMajor in the main sequence); this default only covers callers
+# that dot-source the functions without running the main sequence.
 $DotNetVer = @("8")
 # VC++ Redistributable Version
 $vcVer = "14.44.35211"
+# IIS role services the PowerSyncPro web.config depends on, beyond Web-Server and
+# Web-IP-Security (installed by Install-IIS, reported by -CheckPreReq).
+$IisRoleServices = @('Web-Static-Content', 'Web-Http-Errors', 'Web-Default-Doc', 'Web-Http-Logging')
+# Microsoft 365 endpoints -CheckPreReq tests on TCP 443: Entra ID sign-in and Microsoft Graph.
+$PrereqCloudEndpoints = @('login.microsoftonline.com', 'graph.microsoft.com')
 
 $asciiLogo=@"
  ____                        ____                   ____            
@@ -343,7 +542,10 @@ function Err   { param($Message) Write-Host "[-] $Message" -ForegroundColor Red 
 $script:OfflineMode = 'None'
 
 # Manifest schema version - bump when the manifest structure changes.
-$script:OfflineSchemaVersion = 1
+#   1 - original (v1.0 / v1.1 bundles)
+#   2 - adds pspVersion and dotNetMajor (v1.2); readers still accept schema 1 by
+#       inferring the runtime from the dotnet-hosting asset version.
+$script:OfflineSchemaVersion = 2
 
 # Bundle paths (populated by Initialize-OfflinePaths once a mode is selected).
 $script:BundleDir   = $null   # root of the bundle
@@ -396,7 +598,7 @@ function Get-OfflineAssetTable {
           Description - human-readable label for logs / manifest
     #>
     @(
-        [PSCustomObject]@{ Key='dotnet-hosting'; FileName=$null;                        SubDir='payloads'; SourceUrl=$null;               Dynamic=$true;  Special=$false; Optional=$false; Description='.NET 8 ASP.NET Core Hosting Bundle' }
+        [PSCustomObject]@{ Key='dotnet-hosting'; FileName=$null;                        SubDir='payloads'; SourceUrl=$null;               Dynamic=$true;  Special=$false; Optional=$false; Description='.NET ASP.NET Core Hosting Bundle' }
         [PSCustomObject]@{ Key='vcredist';       FileName='vc_redist.x64.exe';          SubDir='payloads'; SourceUrl=$vcDownloadURL;      Dynamic=$false; Special=$false; Optional=$false; Description='Visual C++ 2015-2022 Redistributable (x64)' }
         [PSCustomObject]@{ Key='urlrewrite';     FileName='rewrite_amd64_en-US.msi';    SubDir='payloads'; SourceUrl="$RewriteUrlBase/rewrite_amd64_en-US.msi"; Dynamic=$false; Special=$false; Optional=$false; Description='IIS URL Rewrite Module (en-US)' }
         [PSCustomObject]@{ Key='arr';            FileName='requestRouter_amd64.msi';    SubDir='payloads'; SourceUrl=$ArrUrl;             Dynamic=$false; Special=$false; Optional=$false; Description='IIS Application Request Routing' }
@@ -422,7 +624,10 @@ function Write-OfflineManifest {
     #>
     param(
         [Parameter(Mandatory)][object[]]$Assets,
-        [string]$PreparedOn
+        [string]$PreparedOn,
+        # PowerSyncPro MSI ProductVersion in the bundle and the .NET major it needs.
+        [string]$PspVersion,
+        [int]$DotNetMajor
     )
 
     $manifest = [PSCustomObject]@{
@@ -431,6 +636,8 @@ function Write-OfflineManifest {
         preparedOn    = $PreparedOn
         preparedOS    = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).Caption
         preparedLocale = (Get-UICulture).Name
+        pspVersion    = $PspVersion
+        dotNetMajor   = $DotNetMajor
         assets        = $Assets
     }
 
@@ -508,16 +715,33 @@ function Get-DownloadToFile {
     Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec $DownloadTimeoutSec
 }
 
+function Get-DotNetMetadataUrl {
+    <#
+        Microsoft release-metadata URL for a .NET major (8 -> .../8.0/releases.json).
+    #>
+    param([Parameter(Mandatory)][int]$Major)
+    return ($DotNetMetadataUrlTemplate -f $Major)
+}
+
 function Resolve-DotNetHostingAsset {
     <#
-        Resolves the latest stable .NET 8 Hosting Bundle download URL / version /
-        filename from the release metadata (same logic Install-dotNet8Hosting uses).
+        Resolves the latest stable ASP.NET Core Hosting Bundle download URL / version /
+        filename for a .NET major from Microsoft's release metadata. Shared by the
+        online install (Install-DotNetHosting) and -PrepareOffline so the two can never
+        pick different builds.
     #>
-    param([Parameter(Mandatory)][string]$MetadataUrl)
+    param(
+        [Parameter(Mandatory)][int]$Major,
+        [string]$MetadataUrl
+    )
 
+    if ([string]::IsNullOrWhiteSpace($MetadataUrl)) { $MetadataUrl = Get-DotNetMetadataUrl -Major $Major }
+    Info "Fetching .NET $Major release metadata from $MetadataUrl ..."
     $releases = Invoke-RestMethod $MetadataUrl -TimeoutSec $WebTimeoutSec
+    # Filter out prerelease versions like "10.0.0-rc.2"
     $stable = $releases.releases | Where-Object { $_.'release-version' -notmatch '-' }
     $latest = $stable | Sort-Object { [version]($_.'release-version') } -Descending | Select-Object -First 1
+    if (-not $latest) { throw "No stable .NET $Major release found in $MetadataUrl" }
     $version = $latest.'release-version'
     $asset = $latest.'aspnetcore-runtime'.files | Where-Object { $_.name -eq 'dotnet-hosting-win.exe' } | Select-Object -First 1
     if (-not $asset) { throw "No .NET Hosting Bundle found in release metadata." }
@@ -569,13 +793,18 @@ function New-AssetRecord {
 }
 
 function Write-OfflineReadme {
-    param([string]$PreparedOn)
+    param(
+        [string]$PreparedOn,
+        [string]$PspVersion,
+        [int]$DotNetMajor
+    )
 
     $readme = @"
 PowerSyncPro Offline Installation Bundle
 ========================================
 Prepared : $PreparedOn
 Script   : $scriptVer
+PSP      : $PspVersion (requires the .NET $DotNetMajor Hosting Bundle, included)
 
 This bundle contains every payload required to install PowerSyncPro on an
 air-gapped server with no internet access.
@@ -597,6 +826,10 @@ Notes:
     (bring-your-own certificate) or a self-signed certificate.
   - If this bundle was prepared without -IncludeSSMS, SQL Server Management
     Studio is not included and will be skipped.
+  - The bundled .NET Hosting Bundle matches the bundled PowerSyncPro version.
+    A different PowerSyncPro MSI may be installed from this bundle with
+    -PSPUrl <path to .msi> only if it needs the same .NET major; otherwise
+    rebuild the bundle with -PrepareOffline -PSPUrl <path to .msi>.
 "@
 
     $readme | Out-File -FilePath (Join-Path $script:BundleDir "README.txt") -Encoding ascii -Force
@@ -610,7 +843,8 @@ function Invoke-PrepareOffline {
         first failure ($ErrorActionPreference = Stop).
     #>
     param(
-        [Parameter(Mandatory)][string]$MetadataUrl,
+        # Explicit -DotNetMajor from the operator; 0 = derive from the PSP MSI version.
+        [int]$DotNetMajor = 0,
         [switch]$IncludeSSMS
     )
 
@@ -624,7 +858,38 @@ function Invoke-PrepareOffline {
         New-Item -ItemType Directory -Path $d -Force | Out-Null
     }
 
+    # The PowerSyncPro MSI goes in first: its ProductVersion decides which .NET Hosting
+    # Bundle the rest of the bundle must carry. -PSPUrl may be a URL (downloaded) or a
+    # local .msi (copied in), the same contract the online install honors.
+    $pspAsset = Get-OfflineAssetTable | Where-Object { $_.Key -eq 'psp' } | Select-Object -First 1
+    $pspOut   = Join-Path (Join-Path $script:BundleDir $pspAsset.SubDir) $pspAsset.FileName
+    if (Test-Path $PSPUrl -PathType Leaf) {
+        $pspSource = (Resolve-Path $PSPUrl).Path
+        Info "Copying local PowerSyncPro installer into the bundle: $pspSource"
+        Copy-Item -Path $pspSource -Destination $pspOut -Force
+    }
+    else {
+        $pspSource = $PSPUrl
+        Info "Downloading $($pspAsset.Description)..."
+        Get-DownloadToFile -Url $pspSource -OutFile $pspOut
+    }
+    $pspVersion = Get-MsiProductVersion -Path $pspOut
+    Ok "PowerSyncPro installer version: $pspVersion"
+    $records += New-AssetRecord -Asset $pspAsset -FullPath $pspOut -SourceUrl $pspSource -Version $pspVersion
+
+    $dotNetChoice = Resolve-PspDotNetMajor -PspVersion $pspVersion -Override $DotNetMajor
+    $bundleDotNetMajor = $dotNetChoice.Major
+    if ($dotNetChoice.Source -eq 'override') {
+        Info ("Bundling the .NET {0} Hosting Bundle as requested by -DotNetMajor (PowerSyncPro {1})." -f $bundleDotNetMajor, $pspVersion)
+    }
+    else {
+        Info ("PowerSyncPro {0} requires the .NET {1} Hosting Bundle." -f $pspVersion, $bundleDotNetMajor)
+    }
+
     foreach ($a in Get-OfflineAssetTable) {
+
+        # Already handled above.
+        if ($a.Key -eq 'psp') { continue }
 
         if ($a.Key -eq 'ssms' -and -not $IncludeSSMS) {
             Info "Skipping SSMS (use -IncludeSSMS to include it in the bundle)."
@@ -636,8 +901,8 @@ function Invoke-PrepareOffline {
         switch ($a.Key) {
 
             'dotnet-hosting' {
-                Info "Resolving latest .NET 8 Hosting Bundle..."
-                $dn = Resolve-DotNetHostingAsset -MetadataUrl $MetadataUrl
+                Info "Resolving latest .NET $bundleDotNetMajor Hosting Bundle..."
+                $dn = Resolve-DotNetHostingAsset -Major $bundleDotNetMajor
                 $out = Join-Path $subDirPath $dn.FileName
                 Info ("Downloading {0} {1}..." -f $a.Description, $dn.Version)
                 Get-DownloadToFile -Url $dn.Url -OutFile $out
@@ -704,8 +969,8 @@ function Invoke-PrepareOffline {
     Copy-Item -Path $PSCommandPath -Destination $scriptDest -Force
     Ok "Copied installer script to $scriptDest"
 
-    Write-OfflineReadme -PreparedOn $preparedOn
-    Write-OfflineManifest -Assets $records -PreparedOn $preparedOn
+    Write-OfflineReadme -PreparedOn $preparedOn -PspVersion $pspVersion -DotNetMajor $bundleDotNetMajor
+    Write-OfflineManifest -Assets $records -PreparedOn $preparedOn -PspVersion $pspVersion -DotNetMajor $bundleDotNetMajor
 
     Ok "Offline bundle prepared successfully at: $script:BundleDir"
     Info "Move the entire folder to the air-gapped server and run:"
@@ -713,19 +978,20 @@ function Invoke-PrepareOffline {
 }
 
 # ------------------ Installation and Requirements Checks ------------------
-function Install-dotNet8Hosting {
+function Install-DotNetHosting {
 # -----------------------
-# Download and install the latest stable .NET 8 Hosting Bundle (Windows)
+# Download and install the latest stable ASP.NET Core Hosting Bundle for a .NET major (Windows)
 # -----------------------
   param(
-    [string]$metadataUrl,
+    # .NET major to install (8 or 10) - decided by the PowerSyncPro version being installed.
+    [Parameter(Mandatory)][int]$Major,
     [string]$tempDir,
     # Offline: full path to a pre-downloaded dotnet-hosting-*-win.exe. When set,
     # the online metadata lookup and download are skipped.
     [string]$LocalPath
     )
 
-  Info "Installing latest stable .NET 8 Hosting Bundle...."
+  Info "Installing latest stable .NET $Major Hosting Bundle...."
 
   if ($LocalPath) {
       if (-not (Test-Path $LocalPath)) { throw "Hosting Bundle not found at offline path: $LocalPath" }
@@ -733,44 +999,197 @@ function Install-dotNet8Hosting {
       Info "Using offline Hosting Bundle: $installerPath"
   }
   else {
-      Info "Fetching release metadata from $metadataUrl ..."
-      $releases = Invoke-RestMethod $metadataUrl -TimeoutSec $WebTimeoutSec
+      # Same resolver -PrepareOffline uses, so online and offline installs pick the same build.
+      $dn = Resolve-DotNetHostingAsset -Major $Major
+      Info "Latest stable .NET $Major release: $($dn.Version)"
+      $installerPath = Join-Path $tempDir $dn.FileName
 
-      # Filter out prerelease versions like "8.0.0-rc.2"
-      $stableReleases = $releases.releases |
-          Where-Object { ($_.'release-version' -notmatch '-') }
-
-      # Sort as real [version] objects
-      $latestRelease = $stableReleases |
-          Sort-Object { [version]($_.'release-version') } -Descending |
-          Select-Object -First 1
-
-      $version = $latestRelease.'release-version'
-      Info "Latest stable .NET 8 release: $version"
-
-      # Look for the hosting bundle in aspnetcore-runtime.files
-      $asset = $latestRelease.'aspnetcore-runtime'.files |
-          Where-Object { $_.name -eq "dotnet-hosting-win.exe" } |
-          Select-Object -First 1
-
-      if (-not $asset) {
-          throw "No Hosting Bundle found in aspnetcore-runtime.files!"
-      }
-
-      $downloadUrl = $asset.url
-      $installerPath = "$tempDir\dotnet-hosting-$version-win.exe"
-
-      Info "Downloading Hosting Bundle from $downloadUrl ..."
+      Info "Downloading Hosting Bundle from $($dn.Url) ..."
       $ProgressPreference = 'SilentlyContinue'
-      Invoke-WebRequest -Uri $downloadUrl -OutFile $installerPath -TimeoutSec $DownloadTimeoutSec
+      Invoke-WebRequest -Uri $dn.Url -OutFile $installerPath -TimeoutSec $DownloadTimeoutSec
   }
 
-  Info "Running Hosting Bundle installer silently..."
-  Start-Process $installerPath -ArgumentList "/quiet /norestart" -Wait
+  $bundleLog = Join-Path $tempDir "DotNetHosting-Install.log"
 
-  Ok ".Net 8 Hosting Bundle installation complete!"
+  # 1618 = another install is running (Windows Update, Edge updater after a restart);
+  # it clears by itself, so wait for it instead of failing the run.
+  $maxAttempts = 4
+  for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+      Info "Running Hosting Bundle installer silently..."
+      $proc = Start-Process $installerPath -ArgumentList "/quiet /norestart /log `"$bundleLog`"" -Wait -PassThru
+      Info "Hosting Bundle installer returned exit code $($proc.ExitCode)."
+
+      if ($proc.ExitCode -ne 1618 -or $attempt -eq $maxAttempts) { break }
+      Warn "Another installation is in progress. Waiting 60 seconds before retrying ($attempt of $($maxAttempts - 1))..."
+      Start-Sleep -Seconds 60
+  }
+
+  if ($proc.ExitCode -notin 0, 3010, 1641) {
+      throw "Hosting Bundle install failed with exit code $($proc.ExitCode). See log: $bundleLog"
+  }
+
+  # Check the folder, not 'dotnet --list-runtimes': a first install puts dotnet on the
+  # machine PATH, which this session does not see yet.
+  $aspNetRoot = Join-Path $env:ProgramFiles "dotnet\shared\Microsoft.AspNetCore.App"
+  if (-not (Get-ChildItem -Path $aspNetRoot -Directory -Filter "$Major.*" -ErrorAction SilentlyContinue)) {
+      throw "Hosting Bundle installer finished, but the ASP.NET Core $Major runtime is not in $aspNetRoot. See log: $bundleLog"
+  }
+
+  Ok ".NET $Major Hosting Bundle installation complete!"
 }
-function Test-dotNet8Hosting {
+
+function Get-MsiProductVersion {
+    <#
+        Reads ProductVersion from an MSI's Property table through the Windows Installer
+        COM API. The database is opened read-only and nothing in the MSI executes.
+        WindowsInstaller.Installer is late-bound, so PowerShell 5.1 has to go through
+        InvokeMember rather than normal member syntax.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (-not (Test-Path $Path -PathType Leaf)) { throw "MSI not found: $Path" }
+    $full = (Resolve-Path $Path).Path
+
+    $installer = $null; $db = $null; $view = $null; $rec = $null
+    $invoke = [Reflection.BindingFlags]::InvokeMethod
+    $getter = [Reflection.BindingFlags]::GetProperty
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $db   = $installer.GetType().InvokeMember('OpenDatabase', $invoke, $null, $installer, @($full, 0))   # 0 = read-only
+        $view = $db.GetType().InvokeMember('OpenView', $invoke, $null, $db, @("SELECT Value FROM Property WHERE Property = 'ProductVersion'"))
+        [void]$view.GetType().InvokeMember('Execute', $invoke, $null, $view, $null)
+        $rec  = $view.GetType().InvokeMember('Fetch', $invoke, $null, $view, $null)
+        if ($null -eq $rec) { throw "The MSI has no ProductVersion property: $full" }
+        $value = $rec.GetType().InvokeMember('StringData', $getter, $null, $rec, @(1))
+        if ([string]::IsNullOrWhiteSpace([string]$value)) { throw "The MSI ProductVersion property is empty: $full" }
+        return ([string]$value).Trim()
+    }
+    finally {
+        if ($null -ne $view) { try { [void]$view.GetType().InvokeMember('Close', $invoke, $null, $view, $null) } catch { } }
+        foreach ($o in @($rec, $view, $db, $installer)) {
+            if ($null -ne $o) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($o) } catch { } }
+        }
+    }
+}
+
+function Get-MsiPropertyValue {
+    <#
+        Reads one property from an MSI's Property table, read-only and without running
+        anything (same approach as Get-MsiProductVersion). Returns $null when the property is
+        absent or the MSI cannot be read.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Name)
+
+    if (-not (Test-Path $Path -PathType Leaf)) { return $null }
+    $full = (Resolve-Path $Path).Path
+
+    $installer = $null; $db = $null; $view = $null; $rec = $null
+    $invoke = [Reflection.BindingFlags]::InvokeMethod
+    $getter = [Reflection.BindingFlags]::GetProperty
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $db   = $installer.GetType().InvokeMember('OpenDatabase', $invoke, $null, $installer, @($full, 0))   # 0 = read-only
+        $view = $db.GetType().InvokeMember('OpenView', $invoke, $null, $db, @("SELECT Value FROM Property WHERE Property = '$Name'"))
+        [void]$view.GetType().InvokeMember('Execute', $invoke, $null, $view, $null)
+        $rec  = $view.GetType().InvokeMember('Fetch', $invoke, $null, $view, $null)
+        if ($null -eq $rec) { return $null }
+        return [string]$rec.GetType().InvokeMember('StringData', $getter, $null, $rec, @(1))
+    }
+    catch { return $null }
+    finally {
+        if ($null -ne $view) { try { [void]$view.GetType().InvokeMember('Close', $invoke, $null, $view, $null) } catch { } }
+        foreach ($o in @($rec, $view, $db, $installer)) {
+            if ($null -ne $o) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($o) } catch { } }
+        }
+    }
+}
+
+function Test-MsiAcceptsProperty {
+    <#
+        True when the MSI declares the public property as one it accepts from the command
+        line. A property set on the msiexec command line only reaches the install's custom
+        actions if it is listed in SecureCustomProperties, so that list is what decides it.
+        An MSI that predates the property would silently ignore it.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Name)
+    $secure = Get-MsiPropertyValue -Path $Path -Name 'SecureCustomProperties'
+    if ([string]::IsNullOrEmpty($secure)) { return $false }
+    return (@($secure -split ';') -contains $Name)
+}
+
+function Resolve-PspDotNetMajor {
+    <#
+        Decides which ASP.NET Core Hosting Bundle major a run needs.
+          -Override    the operator's -DotNetMajor (0 = not given). Always wins.
+          -PspVersion  the MSI ProductVersion (e.g. 3.4.26274.3), mapped via $PspDotNetMap.
+        Returns an object with Major and Source ('override' or 'msi'). Throws when
+        neither input is usable, so the caller can tell the operator what to pass.
+    #>
+    param(
+        [string]$PspVersion,
+        [int]$Override = 0
+    )
+
+    if ($Override -gt 0) {
+        return [PSCustomObject]@{ Major = $Override; Source = 'override' }
+    }
+
+    $parsed = $null
+    if (-not [string]::IsNullOrWhiteSpace($PspVersion) -and [version]::TryParse($PspVersion, [ref]$parsed)) {
+        foreach ($row in $PspDotNetMap) {
+            if ($parsed -ge $row.MinPspVersion) {
+                return [PSCustomObject]@{ Major = [int]$row.DotNetMajor; Source = 'msi' }
+            }
+        }
+    }
+
+    throw ("Cannot determine the .NET runtime for PowerSyncPro version '{0}'. Pass -DotNetMajor 8 or -DotNetMajor 10 explicitly." -f $PspVersion)
+}
+
+function Get-OfflineBundleDotNetMajor {
+    <#
+        The .NET major whose Hosting Bundle a prepared bundle carries. Schema 2
+        manifests (v1.2+) record it as dotNetMajor; older bundles are inferred from the
+        dotnet-hosting asset's version. Returns 0 when it cannot be determined.
+    #>
+    param([Parameter(Mandatory)]$Manifest)
+
+    if (($Manifest.PSObject.Properties.Name -contains 'dotNetMajor') -and $Manifest.dotNetMajor) {
+        return [int]$Manifest.dotNetMajor
+    }
+    $dn = $Manifest.assets | Where-Object { $_.Key -eq 'dotnet-hosting' } | Select-Object -First 1
+    if ($dn -and $dn.Version -and ($dn.Version -match '^(\d+)\.')) { return [int]$Matches[1] }
+    return 0
+}
+
+function Get-PspInstaller {
+    <#
+        Makes the PowerSyncPro MSI available locally and returns its full path. A local
+        file path in -PSPUrl is used as-is; a URL is downloaded into $tempDir. Runs
+        BEFORE the prerequisites so the MSI's ProductVersion can select the .NET
+        runtime; Install-PSP later receives this path and installs from it.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$PSPUrl,
+        [Parameter(Mandatory)][string]$tempDir
+    )
+
+    if (Test-Path $PSPUrl -PathType Leaf) {
+        $local = (Resolve-Path $PSPUrl).Path
+        Info "Using local PowerSyncPro installer: $local"
+        return $local
+    }
+
+    if (-not (Test-Path $tempDir)) { New-Item -Path $tempDir -ItemType Directory -Force | Out-Null }
+    $installer = Join-Path $tempDir "PowerSyncProInstaller.msi"
+    Info "Downloading PowerSyncPro installer from $PSPUrl..."
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest -Uri $PSPUrl -OutFile $installer -UseBasicParsing -TimeoutSec $DownloadTimeoutSec
+    Info "Downloaded to $installer"
+    return $installer
+}
+
+function Test-DotNetHosting {
     param(
         [string[]]$RequiredVersions = @("8")
     )
@@ -1261,7 +1680,9 @@ function Test-SSMS {
 function Install-IIS {
     <#
     .SYNOPSIS
-        Installs IIS and/or Web-IP-Security if missing.
+        Installs IIS and/or Web-IP-Security if missing, then any IIS role services the
+        PSP web.config needs (Static Content, HTTP Errors, Default Document, HTTP Logging)
+        that an existing IIS install lacks.
     .PARAMETER IISInstalled
         Boolean indicating if IIS is already installed.
     .PARAMETER WebIPInstalled
@@ -1291,6 +1712,24 @@ function Install-IIS {
     }
     else {
         Ok "Web-IP-Security is already installed."
+    }
+
+    # Role services the PSP web.config depends on. Install-WindowsFeature Web-Server adds
+    # them by default, but when IIS was already on the server it may have been installed
+    # with a reduced set. Without Static Content, /.well-known (the LetsEncrypt HTTP-01
+    # challenge) returns HTTP 500.21; without HTTP Errors the custom 403 page is not sent.
+    $requiredRoleServices = $IisRoleServices
+    $missingRoleServices = @(Get-WindowsFeature -Name $requiredRoleServices | Where-Object { -not $_.Installed } | ForEach-Object { $_.Name })
+    if ($missingRoleServices.Count -gt 0) {
+        Info "Installing IIS role services not present on this server: $($missingRoleServices -join ', ')..."
+        $roleResult = Install-WindowsFeature -Name $missingRoleServices
+        if (-not $roleResult.Success) {
+            throw "Installing IIS role services ($($missingRoleServices -join ', ')) failed. Install them with Server Manager and re-run the script."
+        }
+        Ok "IIS role services installed: $($missingRoleServices -join ', ')."
+    }
+    else {
+        Ok "Required IIS role services are installed ($($requiredRoleServices -join ', '))."
     }
 }
 function Test-IISFeatures {
@@ -1575,7 +2014,10 @@ function Install-PSP {
     [string]$SqlPort = "1433",
 
     [string]$PSPServiceUser = $null,
-    [string]$PSPServicePassword = $null
+    [string]$PSPServicePassword = $null,
+
+    # Initial portal admin password, passed to the MSI when $UseMsiAdminPassword is on.
+    [string]$AdminPassword = $null
   )
 
   # -----------------------------------
@@ -1670,6 +2112,11 @@ function Install-PSP {
         $Arguments = $Arguments | Where-Object { $_ -notmatch '^USE_LOCAL_SYSTEM=' }
     }
 
+    # Initial admin password (only when the MSI supports it - see $UseMsiAdminPassword)
+    if ($UseMsiAdminPassword -and -not [string]::IsNullOrEmpty($AdminPassword)) {
+        $Arguments += "$MsiAdminPasswordProperty=`"$AdminPassword`""
+    }
+
     #Info "Current MSI Arguments: $Arguments"
 
     # Start MSIExec and Start the Process
@@ -1744,6 +2191,178 @@ function Test-PowerSyncPro {
     # Return true if either condition is met
     return ($serviceRunning -or $msiInstalled)
 }
+
+# ----------------------------------------------------------------------------------
+# Initial admin password
+# A full install hands the MSI a random admin password (see $UseMsiAdminPassword) and
+# shows it once.
+# ----------------------------------------------------------------------------------
+function Test-PspPasswordRule {
+    # Same rule as the portal's Change Password page (and the server's own check).
+    param([string]$Password)
+    return ($Password -cmatch '(?=^.{8,32}$)(?=.*\d)(?=.*[a-z])(?=.*[A-Z])(?!.*\s)^[0-9a-zA-Z!@#$%^&*()]*$')
+}
+
+function New-PspAdminPassword {
+    <#
+    .SYNOPSIS
+        Generates a random admin password that meets the portal password rule.
+    .DESCRIPTION
+        16 characters from upper case, lower case and digits, leaving out characters
+        that are easy to misread (I, O, l, 0, 1). Uses a cryptographic random source.
+    #>
+    param([int]$Length = 16)
+    $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'.ToCharArray()
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    try {
+        do {
+            $sb = New-Object System.Text.StringBuilder
+            $buf = New-Object byte[] 1
+            while ($sb.Length -lt $Length) {
+                $rng.GetBytes($buf)
+                # Reject values above the largest multiple of the set size to avoid bias
+                if ($buf[0] -lt (256 - (256 % $chars.Length))) {
+                    [void]$sb.Append($chars[$buf[0] % $chars.Length])
+                }
+            }
+            $pw = $sb.ToString()
+        } until (Test-PspPasswordRule $pw)
+    }
+    finally { $rng.Dispose() }
+    return $pw
+}
+
+# ----------------------------------------------------------------------------------
+# Showing a generated password once
+# A generated admin password is never written to disk. It goes straight to the console
+# ([Console] output is not captured by Start-Transcript, so it is not in the log, nor in
+# the Marketplace desktop ReadMe copied from it), and the operator must type COPIED to
+# confirm they have saved it. While waiting, the prompt and the taskbar button flash.
+# ----------------------------------------------------------------------------------
+function Write-ConsoleOnly {
+    param([string]$Text = '', [ConsoleColor]$ForegroundColor, [ConsoleColor]$BackgroundColor)
+    $oldFg = [Console]::ForegroundColor; $oldBg = [Console]::BackgroundColor
+    try {
+        if ($PSBoundParameters.ContainsKey('ForegroundColor')) { [Console]::ForegroundColor = $ForegroundColor }
+        if ($PSBoundParameters.ContainsKey('BackgroundColor')) { [Console]::BackgroundColor = $BackgroundColor }
+        [Console]::Write($Text)
+    }
+    finally { [Console]::ForegroundColor = $oldFg; [Console]::BackgroundColor = $oldBg }
+    [Console]::WriteLine()
+}
+
+function Set-PspTaskbarFlash {
+    # Flashes the console window's taskbar button until the window is in front (-Stop ends
+    # it). Best effort: Windows Terminal may ignore it; the flashing prompt still shows.
+    param([switch]$Stop)
+    try {
+        if (-not ('PspTaskbarFlash' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PspTaskbarFlash {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FLASHWINFO { public uint cbSize; public IntPtr hwnd; public uint dwFlags; public uint uCount; public uint dwTimeout; }
+    [DllImport("user32.dll")] public static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
+    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+    public static void Flash(uint flags) {
+        var f = new FLASHWINFO(); f.cbSize = (uint)Marshal.SizeOf(f); f.hwnd = GetConsoleWindow();
+        f.dwFlags = flags; f.uCount = uint.MaxValue; f.dwTimeout = 0;
+        if (f.hwnd != IntPtr.Zero) FlashWindowEx(ref f);
+    }
+}
+'@
+        }
+        # 15 = FLASHW_ALL | FLASHW_TIMERNOFG (until the window comes to the front); 0 = stop
+        [PspTaskbarFlash]::Flash($(if ($Stop) { 0 } else { 15 }))
+    }
+    catch { }
+}
+
+function Test-PspDirectKeyInput {
+    # Keys can be read straight from the console only in a real interactive console. Not
+    # when input is redirected, and not when Read-Host has been replaced by a wrapper that
+    # answers prompts: then the confirmation goes through Read-Host.
+    if (-not [Environment]::UserInteractive) { return $false }
+    if ((Get-Command Read-Host).CommandType -ne 'Cmdlet') { return $false }
+    try { $null = [Console]::KeyAvailable; return (-not [Console]::IsInputRedirected) } catch { return $false }
+}
+
+function Read-PspFlashingConfirmation {
+    # Reads one line while the prompt flashes between two colour schemes. Returns the text.
+    param([Parameter(Mandatory)][string]$Prompt)
+    $styles = @(@{ Fg = [ConsoleColor]::White; Bg = [ConsoleColor]::DarkRed }, @{ Fg = [ConsoleColor]::Black; Bg = [ConsoleColor]::Yellow })
+    $row = [Console]::CursorTop
+    $inputCol = $Prompt.Length + 1
+    $typed = New-Object System.Text.StringBuilder
+    $i = 0; $next = [DateTime]::MinValue
+    Set-PspTaskbarFlash
+    try { [Console]::Beep(880, 150) } catch { }
+    try {
+        while ($true) {
+            if ([DateTime]::Now -ge $next) {
+                $s = $styles[$i % 2]; $i++
+                $col = [Console]::CursorLeft
+                $oldFg = [Console]::ForegroundColor; $oldBg = [Console]::BackgroundColor
+                [Console]::SetCursorPosition(0, $row)
+                [Console]::ForegroundColor = $s.Fg; [Console]::BackgroundColor = $s.Bg
+                [Console]::Write($Prompt)
+                [Console]::ForegroundColor = $oldFg; [Console]::BackgroundColor = $oldBg
+                [Console]::SetCursorPosition([Math]::Max($col, $inputCol), $row)
+                $next = [DateTime]::Now.AddMilliseconds(450)
+            }
+            if (-not [Console]::KeyAvailable) { Start-Sleep -Milliseconds 40; continue }
+            $k = [Console]::ReadKey($true)
+            if ($k.Key -eq [ConsoleKey]::Enter) { break }
+            if ($k.Key -eq [ConsoleKey]::Backspace) {
+                if ($typed.Length -gt 0) { [void]$typed.Remove($typed.Length - 1, 1); [Console]::Write("`b `b") }
+                continue
+            }
+            if (-not [char]::IsControl($k.KeyChar)) { [void]$typed.Append($k.KeyChar); [Console]::Write($k.KeyChar) }
+        }
+    }
+    finally { Set-PspTaskbarFlash -Stop }
+    [Console]::WriteLine()
+    return $typed.ToString()
+}
+
+function Show-PspPasswordOnce {
+    <#
+    .SYNOPSIS
+        Shows a password on the console only and waits until the operator types COPIED,
+        then clears the screen. The log only records that a password was shown.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Password,
+        [string]$UserName = 'admin'
+    )
+    Write-Host "Admin password: shown on screen only, not saved to disk."
+    $bar = '=' * 78
+    while ($true) {
+        Write-ConsoleOnly ''
+        Write-ConsoleOnly $bar -ForegroundColor Yellow
+        Write-ConsoleOnly '  IMPORTANT: SAVE THIS PASSWORD NOW' -ForegroundColor Yellow
+        Write-ConsoleOnly '  It is shown once. It is NOT saved to disk, the installation log or any ReadMe.' -ForegroundColor Yellow
+        Write-ConsoleOnly '  If it is lost, contact PowerSyncPro support to reset it.' -ForegroundColor Yellow
+        Write-ConsoleOnly ''
+        Write-ConsoleOnly ("    PowerSyncPro login:   {0}  /  {1}    " -f $UserName, $Password) -ForegroundColor Black -BackgroundColor Yellow
+        Write-ConsoleOnly ''
+        Write-ConsoleOnly $bar -ForegroundColor Yellow
+        if (-not [Environment]::UserInteractive) {
+            # Nobody can answer a prompt here; the password has been shown once.
+            Write-ConsoleOnly '  Save the password now: it will not be shown again.' -ForegroundColor Yellow
+            return
+        }
+        $prompt = 'Type COPIED and press Enter once you have saved the password:'
+        if (Test-PspDirectKeyInput) { $answer = Read-PspFlashingConfirmation -Prompt $prompt }
+        else { $answer = Read-Host $prompt }
+        if ("$answer".Trim() -ieq 'COPIED') { break }
+        Write-ConsoleOnly ("'{0}' is not COPIED. The password is shown again below." -f "$answer".Trim()) -ForegroundColor Red
+    }
+    try { Clear-Host } catch { }
+    Write-Host "The operator confirmed the admin password was saved."
+}
+
 function Install-Scripts {
     <#
     .SYNOPSIS
@@ -1857,11 +2476,11 @@ function Get-KestrelBackendPort {
     #>
     [CmdletBinding()]
     param(
-        [string]$AppSettingsPath = "C:\Program Files\PowerSyncPro\appsettings.json"
+        [string]$AppSettingsPath = $PspAppSettingsPath
     )
 
     if (-not (Test-Path $AppSettingsPath)) {
-        Info "No appsettings.json at $AppSettingsPath - PowerSyncPro does not appear to be installed on this server."
+        Info "No appsettings.json found (checked the PowerSyncPro service folder, the installed-programs list and $AppSettingsPath) - PowerSyncPro does not appear to be installed on this server."
         return $null
     }
 
@@ -2124,6 +2743,54 @@ function Install-WebConfig {
     if ($DenyWellKnown) {
         $WebConfig = $WebConfig -replace '(?s)[ \t]*<location path="\.well-known">.*?</location>\r?\n', ''
         Info "Reverse-proxy hardening: /.well-known exception removed (cert type is not LetsEncrypt) - path now falls under the root default-deny."
+    }
+
+    # Re-running the script (for example -CompletionOnly to change the certificate) must not
+    # discard the client addresses an operator has allowed since the last run, normally with
+    # WebConfig_Editor.ps1. Those live as <add> entries in the root <ipSecurity> block, the
+    # same block the template above resets. Carry every entry over except the template's own
+    # 127.0.0.1 allow, which stays governed by -LockAdmin. The previous file is backed up to
+    # the temp folder first - not beside web.config, where it could be served as a file.
+    if (Test-Path -LiteralPath $TargetPath) {
+        $backupPath = Join-Path -Path $tempDir -ChildPath ("web.config.bak-{0:yyyyMMdd-HHmmss}" -f (Get-Date))
+        try {
+            if (-not (Test-Path $tempDir)) { New-Item -Path $tempDir -ItemType Directory -Force | Out-Null }
+            Copy-Item -LiteralPath $TargetPath -Destination $backupPath -Force
+            Info "Backed up the existing web.config to $backupPath"
+        }
+        catch {
+            Warn "Could not back up the existing web.config: $($_.Exception.Message)"
+        }
+
+        $keptEntries = @()
+        try {
+            [xml]$existingConfig = Get-Content -LiteralPath $TargetPath -Raw
+            $existingIpSecurity = $existingConfig.SelectSingleNode('/configuration/system.webServer/security/ipSecurity')
+            if ($existingIpSecurity) {
+                foreach ($entry in @($existingIpSecurity.SelectNodes('add'))) {
+                    if ($entry.GetAttribute('ipAddress') -eq '127.0.0.1' -and $entry.GetAttribute('subnetMask') -eq '255.255.255.255') { continue }
+                    $keptEntries += $entry
+                }
+            }
+        }
+        catch {
+            Warn "Could not read the allowed addresses from the existing web.config ($($_.Exception.Message)); re-add them with C:\Scripts\WebConfig_Editor.ps1 if needed."
+        }
+
+        if ($keptEntries.Count -gt 0) {
+            # The root block's closing tag is the only </ipSecurity> in the template: the
+            # <location> blocks use self-closing <ipSecurity allowUnlisted="true" />.
+            $closeTag = '      </ipSecurity>'
+            $insertAt = $WebConfig.IndexOf($closeTag)
+            if ($insertAt -ge 0) {
+                $keptXml = ($keptEntries | ForEach-Object { "        $($_.OuterXml)`r`n" }) -join ''
+                $WebConfig = $WebConfig.Insert($insertAt, $keptXml)
+                foreach ($entry in $keptEntries) {
+                    $label = if ($entry.GetAttribute('ipAddress')) { "$($entry.GetAttribute('ipAddress')) / $($entry.GetAttribute('subnetMask'))" } else { $entry.GetAttribute('domainName') }
+                    Info "Kept allowed address from the existing web.config: $label"
+                }
+            }
+        }
     }
 
     # Write web.config
@@ -2504,7 +3171,7 @@ function Set-PspCertificate {
 
         [string]$SiteName = "Default Web Site",
 
-        [string]$AppSettingsPath = "C:\Program Files\PowerSyncPro\appsettings.json",
+        [string]$AppSettingsPath = $PspAppSettingsPath,
 
         [int]$KestrelHttpsPort = 5001,
 
@@ -2656,7 +3323,7 @@ function Install-CustomPfxCertificate {
 
         [string]$SiteName = "Default Web Site",
 
-        [string]$AppSettingsPath = "C:\Program Files\PowerSyncPro\appsettings.json",
+        [string]$AppSettingsPath = $PspAppSettingsPath,
 
         [int]$KestrelHttpsPort = 5001,
 
@@ -2706,7 +3373,7 @@ function Install-SelfSignedCertificate {
 
         [string]$SiteName = "Default Web Site",
 
-        [string]$AppSettingsPath = "C:\Program Files\PowerSyncPro\appsettings.json",
+        [string]$AppSettingsPath = $PspAppSettingsPath,
 
         [int]$KestrelHttpsPort = 5001,
 
@@ -2804,6 +3471,62 @@ function Register-CertRenewalScheduledTask {
 
     Ok "Scheduled task '$taskName' created/updated successfully." -ForegroundColor Green
 }
+function Get-LetsEncryptRenewalTask {
+    <#
+    .SYNOPSIS
+        Returns the LetsEncrypt renewal task this script registers, or $null if there is none.
+    .OUTPUTS
+        [PSCustomObject] with TaskName, Domain and ContactEmail (read from the task's
+        arguments; either may be $null if the task was edited by hand).
+    #>
+    $task = Get-ScheduledTask -TaskName 'LetsEncrypt-CertRenewal' -ErrorAction SilentlyContinue
+    if (-not $task) { return $null }
+
+    $taskArgs = (@($task.Actions) | ForEach-Object { $_.Arguments }) -join ' '
+    $domain = $null; $email = $null
+    $m = [regex]::Match($taskArgs, '-Domain\s+"?([^"\s]+)"?')
+    if ($m.Success) { $domain = $m.Groups[1].Value }
+    $m = [regex]::Match($taskArgs, '-ContactEmail\s+"?([^"\s]+)"?')
+    if ($m.Success) { $email = $m.Groups[1].Value }
+
+    return [PSCustomObject]@{ TaskName = $task.TaskName; Domain = $domain; ContactEmail = $email }
+}
+function Get-ExistingProxyHostname {
+    <#
+    .SYNOPSIS
+        Returns the hostname a previous run of this script published this server under,
+        or $null when there is no such configuration.
+    .DESCRIPTION
+        Two records this script writes must agree: the frontend URL in the web.config
+        outbound rewrite rule, and the 127.0.0.1 hosts-file entry for that name. Requiring
+        both means a hand-made web.config, or one from another tool, is never mistaken for
+        a previous run. The Marketplace image's placeholder hostname is ignored: that
+        image is unconfigured until its first boot.
+    #>
+    $configPath = Join-Path -Path $WebConfigFolder -ChildPath $WebConfigName
+    if (-not (Test-Path -LiteralPath $configPath)) { return $null }
+
+    $found = $null
+    try {
+        $raw = Get-Content -LiteralPath $configPath -Raw
+        $m = [regex]::Match($raw, 'value="https://([^/":]+)/\{R:2\}"')
+        if ($m.Success) { $found = $m.Groups[1].Value.ToLower() }
+    }
+    catch { return $null }
+    if (-not $found -or -not (Test-HostnameFormat -Name $found)) { return $null }
+    if ($found -eq $ImagePlaceholderHostname) { return $null }
+
+    $hostsPath = "$env:SystemRoot\System32\drivers\etc\hosts"
+    try {
+        $escaped = [regex]::Escape($found)
+        $inHosts = @([System.IO.File]::ReadAllLines($hostsPath) |
+            Where-Object { $_ -match "^\s*127\.0\.0\.1\s+$escaped(\s|$)" }).Count -gt 0
+    }
+    catch { $inHosts = $false }
+    if (-not $inHosts) { return $null }
+
+    return $found
+}
 # ------------------ Helper Functions ------------------
 function Confirm-YesNo {
     [CmdletBinding()]
@@ -2820,15 +3543,30 @@ function Confirm-YesNo {
         }
     }
 }
+function Get-CertDnsNames {
+    # Returns the DNS names on a certificate as strings. The certificate provider's
+    # DnsNameList is empty for certificates without names and cannot be read at all on
+    # some (Azure VMs carry certificates that make it throw), so never index into it
+    # directly under Set-StrictMode.
+    param([Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+    try {
+        return @(@($Certificate.DnsNameList) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Unicode })
+    }
+    catch {
+        return @()
+    }
+}
 function Get-PfxSubject {
     param (
         [string]$PfxPath,
         [SecureString]$Password
     )
 
-    # Load certificate
-    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2
-    $cert.Import($PfxPath, $Password, 'Exportable,PersistKeySet')
+    # Load certificate. The constructor works on .NET Framework and .NET alike (Import()
+    # throws "X509Certificate is immutable" on .NET); the PFX is only read for its names
+    # here, so its key is not persisted.
+    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList @(
+        $PfxPath, $Password, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::DefaultKeySet)
 
     # Collect DNS names from SAN
     $dnsNames = @()
@@ -2870,13 +3608,20 @@ function Resolve-CertHostname {
             answers on; enterprise certificates routinely carry a handful of SANs and
             silently taking the first is a coin flip.
           - Exactly one plain name. Use it without prompting.
+
+        With -PreferredHostname (the name from -Hostname, or the one this server is
+        already configured for), that name is used without prompting whenever the
+        certificate covers it, as a listed name or one label under a wildcard. If it does
+        not, the operator is told so and chooses as above.
     .OUTPUTS
         [PSCustomObject] with Hostname, ChosenWildcard and WildcardValidated.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [string[]]$CertFqdns
+        [string[]]$CertFqdns,
+
+        [string]$PreferredHostname
     )
 
     $names = @($CertFqdns |
@@ -2888,6 +3633,30 @@ function Resolve-CertHostname {
 
     $wildcards = @($names | Where-Object { $_.StartsWith('*.') })
     $plain     = @($names | Where-Object { -not $_.StartsWith('*.') })
+
+    if (-not [string]::IsNullOrWhiteSpace($PreferredHostname)) {
+        $preferred = $PreferredHostname.Trim().ToLower()
+        if ($plain -contains $preferred) {
+            Ok ("Using {0}, which this certificate covers." -f $preferred)
+            return [PSCustomObject]@{
+                Hostname          = $preferred
+                ChosenWildcard    = $null
+                WildcardValidated = $false
+            }
+        }
+        foreach ($w in $wildcards) {
+            $root = $w.Substring(2)
+            if ($preferred.EndsWith("." + $root) -and (($preferred -split '\.').Count -eq (($root -split '\.').Count + 1))) {
+                Ok ("Using {0}, which wildcard {1} covers." -f $preferred, $w)
+                return [PSCustomObject]@{
+                    Hostname          = $preferred
+                    ChosenWildcard    = $w
+                    WildcardValidated = $true
+                }
+            }
+        }
+        Warn ("This certificate does not cover {0}, the hostname this server is set up for. Choose the name to use." -f $preferred)
+    }
 
     $ChosenWildcard = $null
 
@@ -3854,16 +4623,17 @@ function Select-ExistingCertificate {
 
     $now           = Get-Date
     $serverAuthOid = '1.3.6.1.5.5.7.3.1'
-    $ekuOid        = '2.5.29.37'
 
     $candidates = @(Get-ChildItem -Path $StoreLocation -ErrorAction SilentlyContinue |
         Where-Object { $_.HasPrivateKey -and $_.NotAfter -gt $now -and $_.NotBefore -le $now } |
         Where-Object {
             # A certificate with no EKU extension is unrestricted; otherwise Server
-            # Authentication has to be present or it cannot serve HTTPS.
-            $eku = @($_.Extensions | Where-Object { $_.Oid.Value -eq $ekuOid })
+            # Authentication has to be present or it cannot serve HTTPS. Read from the
+            # extension itself: the provider's EnhancedKeyUsageList cannot be read on some
+            # certificates (see Get-CertDnsNames).
+            $eku = @($_.Extensions | Where-Object { $_ -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension] })
             ($eku.Count -eq 0) -or
-            (@($_.EnhancedKeyUsageList | Where-Object { $_.ObjectId -eq $serverAuthOid }).Count -gt 0)
+            (@($eku | ForEach-Object { $_.EnhancedKeyUsages } | Where-Object { $_.Value -eq $serverAuthOid }).Count -gt 0)
         } |
         Sort-Object NotAfter -Descending)
 
@@ -3886,7 +4656,7 @@ function Select-ExistingCertificate {
     Write-Host ""
     for ($i = 0; $i -lt $candidates.Count; $i++) {
         $c     = $candidates[$i]
-        $names = (@($c.DnsNameList | ForEach-Object { $_.Unicode }) -join ', ')
+        $names = ((Get-CertDnsNames -Certificate $c) -join ', ')
         if ([string]::IsNullOrWhiteSpace($names)) { $names = $c.GetNameInfo('SimpleName', $false) }
 
         $isBound = ($boundThumb -and $c.Thumbprint.ToUpper() -eq $boundThumb)
@@ -3925,12 +4695,603 @@ function Select-ExistingCertificate {
         Warn ("Invalid choice. Enter a number between 1 and {0}, or Q." -f $candidates.Count)
     }
 }
+# ------------------ Prerequisite Check (-CheckPreReq) ------------------
+# Read-only check of a server against the PowerSyncPro prerequisites, for operators who
+# install PowerSyncPro by hand. It reuses the installer's own Test-* functions, so the
+# check and the install agree on what "installed" means. Nothing is installed or changed.
+# Every finding goes through Add-PrereqResult; the summary and exit code are built from
+# $script:PrereqResults.
+function Add-PrereqResult {
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Area,
+        [Parameter(Mandatory, Position = 1)][string]$Item,
+        [Parameter(Mandatory, Position = 2)][ValidateSet('PASS', 'WARN', 'FAIL', 'INFO')][string]$Status,
+        [Parameter(Position = 3)][string]$Detail = '',
+        [Parameter(Position = 4)][string]$Fix = ''
+    )
+    $script:PrereqResults += [PSCustomObject]@{ Area = $Area; Item = $Item; Status = $Status; Detail = $Detail; Fix = $Fix }
+    $line = if ($Detail) { "{0}: {1}" -f $Item, $Detail } else { $Item }
+    switch ($Status) {
+        'PASS' { Ok $line }
+        'WARN' { Warn $line }
+        'FAIL' { Err $line }
+        'INFO' { Info $line }
+    }
+    if ($Fix -and $Status -ne 'PASS') { Write-Host "      -> $Fix" -ForegroundColor Gray }
+}
+function Test-TcpPort {
+    <#
+        TCP connect with a timeout. Returns 'Open', 'NoResponse' or 'NoDns'.
+        Test-NetConnection pings first and waits about 20 seconds per closed port, which
+        is too slow for a list of hosts.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$ComputerName,
+        [Parameter(Mandatory)][int]$Port,
+        [int]$TimeoutMs = 3000
+    )
+    try { $null = [System.Net.Dns]::GetHostAddresses($ComputerName) } catch { return 'NoDns' }
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $client.BeginConnect($ComputerName, $Port, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) { return 'NoResponse' }
+        $client.EndConnect($iar)
+        return 'Open'
+    }
+    catch { return 'NoResponse' }
+    finally { $client.Close() }
+}
+function Read-PrereqInput {
+    # Read-Host for the check's optional questions; a host that cannot prompt
+    # (powershell -NonInteractive) counts as no answer instead of stopping the check.
+    param([Parameter(Mandatory)][string]$Prompt)
+    try { return ([string](Read-Host $Prompt)).Trim() } catch { return '' }
+}
+function Get-UninstallEntry {
+    # Programs from the uninstall registry keys whose DisplayName matches -NameLike.
+    param([Parameter(Mandatory)][string]$NameLike)
+    foreach ($path in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') {
+        if (-not (Test-Path $path)) { continue }
+        Get-ChildItem -Path $path -ErrorAction SilentlyContinue |
+            Get-ItemProperty -ErrorAction SilentlyContinue |
+            Where-Object { $_.PSObject.Properties.Name -contains 'DisplayName' -and $_.DisplayName -like $NameLike } |
+            ForEach-Object {
+                [PSCustomObject]@{
+                    Name    = $_.DisplayName
+                    Version = if ($_.PSObject.Properties.Name -contains 'DisplayVersion') { $_.DisplayVersion } else { $null }
+                }
+            }
+    }
+}
+function Get-SqlServerProbe {
+    <#
+        Signs in to a SQL Server as the current Windows account and reads its version,
+        edition and whether this account can create databases (the PowerSyncPro MSI
+        creates its database as the account that runs it). Nothing is written.
+    #>
+    param([Parameter(Mandatory)][string]$Server)
+    $result = [PSCustomObject]@{ Connected = $false; Version = $null; Edition = $null; CanCreateDb = $false; LoginFailed = $false; Error = $null }
+    $conn = New-Object System.Data.SqlClient.SqlConnection("Server=$Server;Database=master;Integrated Security=SSPI;Connect Timeout=10")
+    try {
+        $conn.Open()
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandText = "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64)), CAST(SERVERPROPERTY('Edition') AS nvarchar(128)), HAS_PERMS_BY_NAME(NULL, NULL, 'CREATE ANY DATABASE')"
+        $reader = $cmd.ExecuteReader()
+        if ($reader.Read()) {
+            $result.Version     = $reader.GetString(0)
+            $result.Edition     = $reader.GetString(1)
+            $result.CanCreateDb = (-not $reader.IsDBNull(2)) -and ($reader.GetInt32(2) -eq 1)
+        }
+        $reader.Close()
+        $result.Connected = $true
+    }
+    catch {
+        # PowerShell wraps .NET method exceptions; find the SqlException for its error number.
+        $ex = $_.Exception
+        while ($ex -and -not ($ex -is [System.Data.SqlClient.SqlException])) { $ex = $ex.InnerException }
+        if ($ex) {
+            $result.Error = ($ex.Message -split "`r?`n")[0]
+            if ($ex.Number -eq 18456) { $result.LoginFailed = $true }
+        }
+        else { $result.Error = ($_.Exception.Message -split "`r?`n")[0] }
+    }
+    finally { $conn.Dispose() }
+    return $result
+}
+function Get-SqlVersionName {
+    # "16.0.1000.6" -> "SQL Server 2022"
+    param([string]$Version)
+    $names = @{ 11 = 'SQL Server 2012'; 12 = 'SQL Server 2014'; 13 = 'SQL Server 2016'; 14 = 'SQL Server 2017'; 15 = 'SQL Server 2019'; 16 = 'SQL Server 2022'; 17 = 'SQL Server 2025' }
+    if ($Version -match '^(\d+)\.') {
+        $major = [int]$Matches[1]
+        if ($names.ContainsKey($major)) { return $names[$major] }
+    }
+    return "SQL Server $Version"
+}
+function Add-SqlProbeResult {
+    # Turns a Get-SqlServerProbe result into check results.
+    param([Parameter(Mandatory)]$Probe, [Parameter(Mandatory)][string]$Label)
+    $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ($Probe.Connected) {
+        $major = 0
+        if ($Probe.Version -match '^(\d+)\.') { $major = [int]$Matches[1] }
+        $detail = "{0} ({1}, {2})" -f (Get-SqlVersionName -Version $Probe.Version), $Probe.Version, $Probe.Edition
+        if ($major -ge 15) { Add-PrereqResult 'SQL Server' $Label 'PASS' $detail }
+        else { Add-PrereqResult 'SQL Server' $Label 'WARN' "$detail is older than SQL Server 2019" 'SQL Server 2019 or newer is recommended.' }
+
+        if ($Probe.CanCreateDb) { Add-PrereqResult 'SQL Server' 'Database permission' 'PASS' "$who can create databases on $Label" }
+        else {
+            Add-PrereqResult 'SQL Server' 'Database permission' 'WARN' "$who cannot create databases on $Label" `
+                'The PowerSyncPro installer creates its database as the account that runs it. That account needs dbcreator (or sysadmin) on this SQL Server.'
+        }
+    }
+    elseif ($Probe.LoginFailed) {
+        Add-PrereqResult 'SQL Server' $Label 'WARN' "reachable, but $who could not sign in" `
+            'The account that runs the PowerSyncPro installer needs a SQL Server login with permission to create databases.'
+    }
+    else {
+        Add-PrereqResult 'SQL Server' $Label 'FAIL' "could not connect: $($Probe.Error)" `
+            'Check the server and instance name, that SQL Server accepts TCP/IP connections, and that firewalls allow this server through.'
+    }
+}
+function Invoke-PrereqCheck {
+    <#
+    .SYNOPSIS
+        Read-only check of this server against the PowerSyncPro prerequisites (-CheckPreReq).
+    .DESCRIPTION
+        Reports hardware, domain membership, pending restarts, the OS, the ASP.NET Core
+        runtime matching the PowerSyncPro version, VC++, SQL Server (local instances, or a
+        server elsewhere given with -SqlServer or at the prompt), SSMS, the IIS reverse-proxy
+        stack, local ports and firewall rules, and connectivity to Active Directory and
+        Microsoft 365. Installs and changes nothing. Results are left in $script:PrereqResults.
+    #>
+    param(
+        [int]$DotNetMajor = 0,
+        [string]$PSPUrl,
+        [int]$KestrelHttpPort = 5000,
+        [int]$KestrelHttpsPort = 5001,
+        [string]$SqlServer,
+        # Set when the port came from the command line, so appsettings.json does not override it.
+        [switch]$HttpPortGiven,
+        [switch]$HttpsPortGiven
+    )
+
+    $script:PrereqResults = @()
+    $interactive = [Environment]::UserInteractive
+
+    # ---------------- System ----------------
+    Write-Host ""
+    Info "== System =="
+    $cs = Get-CimInstance Win32_ComputerSystem
+    $os = Get-CimInstance Win32_OperatingSystem
+    Add-PrereqResult 'System' 'Processors' 'INFO' ("{0} logical processor(s)" -f $cs.NumberOfLogicalProcessors)
+    Add-PrereqResult 'System' 'Memory' 'INFO' ("{0} GB" -f [math]::Round($cs.TotalPhysicalMemory / 1GB, 1))
+    foreach ($disk in @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3')) {
+        Add-PrereqResult 'System' ("Drive {0}" -f $disk.DeviceID.TrimEnd(':')) 'INFO' ("{0} GB free of {1} GB" -f [math]::Round($disk.FreeSpace / 1GB, 1), [math]::Round($disk.Size / 1GB, 1))
+    }
+    if ($cs.PartOfDomain) { Add-PrereqResult 'System' 'Domain' 'INFO' "joined to $($cs.Domain)" }
+    else { Add-PrereqResult 'System' 'Domain' 'INFO' "not domain-joined (workgroup $($cs.Domain))" }
+
+    $pending = @()
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pending += 'Windows servicing' }
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pending += 'Windows Update' }
+    if (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue) { $pending += 'pending file operations' }
+    if ($pending.Count) {
+        Add-PrereqResult 'System' 'Restart' 'WARN' ("a restart is pending ({0})" -f ($pending -join ', ')) 'Restart the server before installing; SQL Server setup will not run while a restart is pending.'
+    }
+    else { Add-PrereqResult 'System' 'Restart' 'PASS' 'no restart pending' }
+
+    if (Test-IsServer2019OrNewer 6>$null) {
+        Add-PrereqResult 'System' 'Operating system' 'PASS' ("{0} (build {1})" -f $os.Caption, $os.BuildNumber)
+    }
+    else {
+        Add-PrereqResult 'System' 'Operating system' 'FAIL' ("{0} (build {1})" -f $os.Caption, $os.BuildNumber) 'Windows Server 2019 or newer is required.'
+    }
+
+    $pspSvc   = Get-Service -Name 'PowerSyncPro' -ErrorAction SilentlyContinue
+    $pspEntry = @(Get-UninstallEntry -NameLike 'PowerSyncPro*' | Where-Object { $_.Name -notlike '*Agent*' }) | Select-Object -First 1
+    if ($pspEntry -or $pspSvc) {
+        $verText = if ($pspEntry -and $pspEntry.Version) { "version $($pspEntry.Version)" } else { 'version unknown' }
+        $svcText = if ($pspSvc) { "service $($pspSvc.Status)" } else { 'no service' }
+        Add-PrereqResult 'System' 'PowerSyncPro' 'INFO' "already installed ($verText, $svcText)"
+    }
+    else { Add-PrereqResult 'System' 'PowerSyncPro' 'INFO' 'not installed yet' }
+
+    # ---------------- Runtimes ----------------
+    Write-Host ""
+    Info "== Runtimes =="
+    # The ASP.NET Core runtime has to match the PowerSyncPro version (3.4+ = .NET 10,
+    # earlier = .NET 8; the .NET host never rolls forward across majors). The version comes
+    # from, in order: -DotNetMajor, the installed PowerSyncPro, a local MSI in -PSPUrl, the
+    # MSI -PreReqOnly leaves in the temp folder. With none of those, the current release is
+    # assumed (the newest row of $PspDotNetMap, i.e. .NET 10).
+    $major = 0
+    $needBy = $null
+    if ($DotNetMajor -gt 0) { $major = $DotNetMajor; $needBy = '-DotNetMajor' }
+    if (-not $major -and $pspEntry -and $pspEntry.Version) {
+        try { $major = (Resolve-PspDotNetMajor -PspVersion $pspEntry.Version).Major; $needBy = "the installed PowerSyncPro $($pspEntry.Version)" } catch { $major = 0 }
+    }
+    foreach ($msiCandidate in @($PSPUrl, (Join-Path $tempDir 'PowerSyncProInstaller.msi'))) {
+        if ($major -or -not (Test-Path $msiCandidate -PathType Leaf)) { continue }
+        try {
+            $msiPath = (Resolve-Path $msiCandidate).Path
+            $msiVersion = Get-MsiProductVersion -Path $msiPath
+            $major = (Resolve-PspDotNetMajor -PspVersion $msiVersion).Major
+            $needBy = "PowerSyncPro $msiVersion ($msiPath)"
+        }
+        catch { $major = 0 }
+    }
+    $assumed = $false
+    if (-not $major) {
+        $newest = $PspDotNetMap | Sort-Object MinPspVersion -Descending | Select-Object -First 1
+        $major = [int]$newest.DotNetMajor
+        $needBy = "PowerSyncPro $($newest.MinPspVersion) and later (version not known, current release assumed)"
+        $assumed = $true
+    }
+
+    $aspNet = @()
+    try {
+        $aspNet = @(& dotnet --list-runtimes 2>$null |
+            Where-Object { $_ -match '^Microsoft\.AspNetCore\.App\s+\d+\.\d+\.\d+' } |
+            ForEach-Object { ($_ -split '\s+')[1] })
+    }
+    catch { $aspNet = @() }
+
+    $matching = @($aspNet | Where-Object { $_ -like "$major.*" })
+    if ($matching.Count) {
+        Add-PrereqResult 'Runtimes' ".NET $major ASP.NET Core runtime" 'PASS' ("{0} installed, needed by {1}" -f ($matching -join ', '), $needBy)
+    }
+    else {
+        $have = if ($aspNet.Count) { "; installed: $($aspNet -join ', ')" } else { '' }
+        Add-PrereqResult 'Runtimes' ".NET $major ASP.NET Core runtime" 'FAIL' "not installed, needed by $needBy$have" `
+            "Install the ASP.NET Core $major Hosting Bundle from https://dotnet.microsoft.com/download/dotnet/$major.0, or run this script with -PreReqOnly."
+    }
+    if ($assumed) {
+        Add-PrereqResult 'Runtimes' 'PowerSyncPro version' 'INFO' 'not known, so the current release was assumed; for an earlier version re-run with -PSPUrl <path to the MSI> or -DotNetMajor 8'
+    }
+
+    if (Test-VCRedistributable -RequiredVersion $vcVer 6>$null) {
+        Add-PrereqResult 'Runtimes' 'Visual C++ Redistributable (x64)' 'PASS' "$vcVer or newer installed"
+    }
+    else {
+        Add-PrereqResult 'Runtimes' 'Visual C++ Redistributable (x64)' 'FAIL' "$vcVer or newer not installed" `
+            "Install it from $vcDownloadURL, or run this script with -PreReqOnly."
+    }
+
+    # ---------------- SQL Server ----------------
+    Write-Host ""
+    Info "== SQL Server =="
+    $sqlRemote = $false
+    $localSql = @(Get-LocalSqlInstances)
+    if (-not $SqlServer -and $localSql.Count -eq 0 -and $interactive) {
+        Write-Host "No SQL Server instance was found on this server." -ForegroundColor Yellow
+        $SqlServer = Read-PrereqInput "If PowerSyncPro will use SQL Server on another server, enter it (e.g. sql01.corp.local, sql01\INSTANCE or sql01,1433), or press Enter to skip"
+    }
+
+    if ($SqlServer) {
+        $sqlRemote = $true
+        # host, host\instance, host,port or host\instance,port
+        $sqlHost = $SqlServer
+        $sqlPort = 0
+        $sqlInstance = $null
+        if ($sqlHost -match '^(.+),(\d+)$') { $sqlHost = $Matches[1]; $sqlPort = [int]$Matches[2] }
+        if ($sqlHost -match '^([^\\]+)\\(.+)$') { $sqlHost = $Matches[1]; $sqlInstance = $Matches[2] }
+        if (-not $sqlPort -and -not $sqlInstance) { $sqlPort = 1433 }
+
+        if ($sqlPort) {
+            switch (Test-TcpPort -ComputerName $sqlHost -Port $sqlPort -TimeoutMs 5000) {
+                'Open' { Add-PrereqResult 'SQL Server' 'Network' 'PASS' "$sqlHost answers on TCP $sqlPort" }
+                'NoDns' { Add-PrereqResult 'SQL Server' 'Network' 'FAIL' "$sqlHost does not resolve in DNS" 'Check the server name.' }
+                default {
+                    Add-PrereqResult 'SQL Server' 'Network' 'FAIL' "no answer from $sqlHost on TCP $sqlPort" `
+                        "Allow TCP $sqlPort from this server to the SQL Server (Windows Firewall on the SQL Server and any network firewall), and make sure SQL Server accepts TCP/IP connections."
+                }
+            }
+        }
+        else {
+            Add-PrereqResult 'SQL Server' 'Network' 'INFO' "named instance $sqlInstance on ${sqlHost}: its port is looked up through the SQL Server Browser service (UDP 1434); the sign-in test below covers it"
+        }
+        Add-SqlProbeResult -Probe (Get-SqlServerProbe -Server $SqlServer) -Label $SqlServer
+    }
+    elseif ($localSql.Count -gt 0) {
+        foreach ($inst in $localSql) {
+            $svcName = if ($inst.Instance -eq 'MSSQLSERVER') { 'MSSQLSERVER' } else { 'MSSQL$' + $inst.Instance }
+            $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+            $label = "Local instance $($inst.Instance)"
+            if ($svc -and $svc.Status -eq 'Running') {
+                $server = if ($inst.Instance -eq 'MSSQLSERVER') { '.' } else { '.\' + $inst.Instance }
+                Add-SqlProbeResult -Probe (Get-SqlServerProbe -Server $server) -Label $label
+            }
+            else {
+                $state = if ($svc) { "service $($svc.Status)" } else { 'service not found' }
+                Add-PrereqResult 'SQL Server' $label 'WARN' ("{0} {1}, {2}" -f $inst.Edition, $inst.Version, $state) "Start the SQL Server ($($inst.Instance)) service."
+            }
+        }
+        Add-PrereqResult 'SQL Server' 'Remote SQL Server' 'INFO' 'if PowerSyncPro will use SQL Server on another server instead, re-run with -SqlServer <server>'
+    }
+    else {
+        Add-PrereqResult 'SQL Server' 'SQL Server' 'FAIL' 'no SQL Server on this server, and no other server given' `
+            'Install SQL Server Express by running this script with -PreReqOnly, or re-run this check with -SqlServer <server> to check SQL Server on another server.'
+    }
+
+    if ($sqlRemote) {
+        Add-PrereqResult 'SQL Server' 'SQL Server Management Studio' 'INFO' 'not checked: SQL Server is on another server'
+    }
+    elseif (Test-SSMS 6>$null) {
+        Add-PrereqResult 'SQL Server' 'SQL Server Management Studio' 'PASS' 'installed'
+    }
+    else {
+        Add-PrereqResult 'SQL Server' 'SQL Server Management Studio' 'INFO' 'not installed (optional, for managing the database)' "Download: $SsmsUrl"
+    }
+
+    # ---------------- IIS reverse proxy ----------------
+    Write-Host ""
+    Info "== IIS reverse proxy =="
+    $proxyFix = 'Needed to publish PowerSyncPro through IIS. After installing PowerSyncPro, run this script with -ReverseProxyOnly to install and configure it.'
+    if (Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue) {
+        $features = @(Get-WindowsFeature -Name (@('Web-Server', 'Web-IP-Security') + $IisRoleServices))
+        $missing  = @($features | Where-Object { -not $_.Installed } | ForEach-Object { $_.Name })
+        if (-not $missing.Count) {
+            Add-PrereqResult 'IIS' 'IIS' 'PASS' ("installed with {0}" -f ((@('Web-IP-Security') + $IisRoleServices) -join ', '))
+        }
+        elseif ($missing -contains 'Web-Server') {
+            Add-PrereqResult 'IIS' 'IIS' 'WARN' 'not installed' $proxyFix
+        }
+        else {
+            # IIS installed with a reduced feature set: without Static Content, /.well-known
+            # (the LetsEncrypt challenge) returns HTTP 500.21; without HTTP Errors the
+            # custom 403 page is not sent.
+            Add-PrereqResult 'IIS' 'IIS' 'WARN' ("installed, but missing {0}" -f ($missing -join ', ')) `
+                ("Install-WindowsFeature {0} (or run -ReverseProxyOnly, which installs them)." -f ($missing -join ', '))
+        }
+    }
+    else {
+        Add-PrereqResult 'IIS' 'IIS' 'WARN' 'cannot check: the Server Manager cmdlets are not available on this OS'
+    }
+
+    if (Test-IISUrlRewrite 6>$null) { Add-PrereqResult 'IIS' 'URL Rewrite' 'PASS' 'installed' }
+    else { Add-PrereqResult 'IIS' 'URL Rewrite' 'WARN' 'not installed' $proxyFix }
+
+    $arr = Test-IISARR
+    if ($arr.ARRInstalled -and $arr.ARRActivated) { Add-PrereqResult 'IIS' 'Application Request Routing' 'PASS' 'installed, proxy enabled' }
+    elseif ($arr.ARRInstalled) {
+        Add-PrereqResult 'IIS' 'Application Request Routing' 'WARN' 'installed, but the proxy is not enabled' `
+            'In IIS Manager: server node > Application Request Routing Cache > Server Proxy Settings > Enable proxy. -ReverseProxyOnly also enables it.'
+    }
+    else { Add-PrereqResult 'IIS' 'Application Request Routing' 'WARN' 'not installed' $proxyFix }
+
+    # ---------------- Ports and firewall ----------------
+    Write-Host ""
+    Info "== Ports and firewall =="
+    $pspPid = 0
+    $pspCim = Get-CimInstance Win32_Service -Filter "Name='PowerSyncPro'" -ErrorAction SilentlyContinue
+    if ($pspCim) { $pspPid = [int]$pspCim.ProcessId }
+
+    # On a server where PowerSyncPro is already installed, check the ports it is configured
+    # for rather than the defaults. Ports given on the command line still win.
+    if (Test-Path $PspAppSettingsPath) {
+        $cfgPorts = @{}
+        try {
+            $endpoints = (Get-Content $PspAppSettingsPath -Raw | ConvertFrom-Json).Kestrel.Endpoints
+            foreach ($name in 'Http', 'Https') {
+                if ($endpoints -and $endpoints.PSObject.Properties.Name -contains $name) {
+                    $m = [regex]::Match([string]$endpoints.$name.Url, ':(\d{1,5})/?\s*$')
+                    if ($m.Success) { $cfgPorts[$name] = [int]$m.Groups[1].Value }
+                }
+            }
+        }
+        catch { Add-PrereqResult 'Ports' 'Configured ports' 'WARN' "could not read ${PspAppSettingsPath}: $($_.Exception.Message)" }
+        if ($cfgPorts.Count) {
+            # Say where each checked port came from: appsettings.json, the command line or the default.
+            $src = @{}
+            foreach ($name in 'Http', 'Https') {
+                $given = if ($name -eq 'Http') { $HttpPortGiven } else { $HttpsPortGiven }
+                if ($given) { $src[$name] = 'command line' }
+                elseif ($cfgPorts.ContainsKey($name)) { $src[$name] = 'appsettings.json' }
+                else { $src[$name] = 'default' }
+            }
+            if ($src['Http'] -eq 'appsettings.json') { $KestrelHttpPort = $cfgPorts['Http'] }
+            if ($src['Https'] -eq 'appsettings.json') { $KestrelHttpsPort = $cfgPorts['Https'] }
+            $cfgText = (@($cfgPorts.Keys | Sort-Object | ForEach-Object { "$($_.ToUpper()) $($cfgPorts[$_])" }) -join ' / ')
+            Add-PrereqResult 'Ports' 'Configured ports' 'INFO' ("PowerSyncPro is configured for {0} in appsettings.json; checking HTTP {1} ({2}) and HTTPS {3} ({4})" -f
+                $cfgText, $KestrelHttpPort, $src['Http'], $KestrelHttpsPort, $src['Https'])
+        }
+    }
+
+    foreach ($port in @($KestrelHttpPort, $KestrelHttpsPort)) {
+        $item = "Port $port (PowerSyncPro backend)"
+        $listen = @(Get-ListeningPort -Port $port | Where-Object { $_.State -eq 'LISTENING' -and $_.LocalAddr })
+        if (-not $listen.Count) { Add-PrereqResult 'Ports' $item 'PASS' 'free' }
+        elseif ($pspPid -and @($listen | Where-Object { [int]$_.ProcId -eq $pspPid }).Count) { Add-PrereqResult 'Ports' $item 'PASS' 'in use by PowerSyncPro' }
+        else {
+            Add-PrereqResult 'Ports' $item 'FAIL' ("in use by {0} (PID {1})" -f $listen[0].Process, $listen[0].ProcId) `
+                'PowerSyncPro listens on this port. Stop or reconfigure that program, or choose other ports when installing PowerSyncPro (and re-run this check with -KestrelHttpPort / -KestrelHttpsPort).'
+        }
+    }
+
+    foreach ($port in 80, 443) {
+        $listen = @(Get-ListeningPort -Port $port | Where-Object { $_.State -eq 'LISTENING' -and $_.LocalAddr })
+        if (-not $listen.Count) { Add-PrereqResult 'Ports' "Port $port" 'INFO' 'free' }
+        elseif ($listen[0].IISSite) { Add-PrereqResult 'Ports' "Port $port" 'INFO' "used by IIS site '$($listen[0].IISSite)'" }
+        elseif ([string]$listen[0].ProcId -eq '4') { Add-PrereqResult 'Ports' "Port $port" 'INFO' 'used by HTTP.sys (System)' }
+        else {
+            Add-PrereqResult 'Ports' "Port $port" 'WARN' ("in use by {0} (PID {1})" -f $listen[0].Process, $listen[0].ProcId) `
+                'The IIS reverse proxy needs ports 80 and 443 on this server.'
+        }
+    }
+
+    $profiles = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue | Where-Object { $_.Enabled })
+    if (-not $profiles.Count) {
+        Add-PrereqResult 'Ports' 'Windows Firewall' 'INFO' 'off for all profiles; no inbound rules needed'
+    }
+    else {
+        $tcpFilters = @(Get-NetFirewallPortFilter -All -ErrorAction SilentlyContinue | Where-Object { $_.Protocol -eq 'TCP' })
+        $allowed = @{}
+        foreach ($port in @(443, 80, $KestrelHttpsPort)) {
+            $rules = @($tcpFilters | Where-Object { @($_.LocalPort) -contains [string]$port } |
+                Get-NetFirewallRule -ErrorAction SilentlyContinue |
+                Where-Object { [string]$_.Enabled -eq 'True' -and [string]$_.Direction -eq 'Inbound' -and [string]$_.Action -eq 'Allow' })
+            $allowed[$port] = $rules.Count -gt 0
+        }
+        if ($allowed[443]) { Add-PrereqResult 'Ports' 'Firewall TCP 443 inbound' 'PASS' 'allowed' }
+        else {
+            Add-PrereqResult 'Ports' 'Firewall TCP 443 inbound' 'WARN' 'no enabled inbound allow rule' `
+                'Migration Agents and browsers reach PowerSyncPro on 443. -ReverseProxyOnly adds the rule, or: New-NetFirewallRule -DisplayName "PowerSyncPro HTTPS" -Direction Inbound -Protocol TCP -LocalPort 443 -Action Allow'
+        }
+        if ($allowed[80]) { Add-PrereqResult 'Ports' 'Firewall TCP 80 inbound' 'PASS' 'allowed' }
+        else { Add-PrereqResult 'Ports' 'Firewall TCP 80 inbound' 'INFO' 'no enabled inbound allow rule (needed only for LetsEncrypt certificates)' }
+        if ($allowed[$KestrelHttpsPort]) { Add-PrereqResult 'Ports' "Firewall TCP $KestrelHttpsPort inbound" 'PASS' 'allowed' }
+        else { Add-PrereqResult 'Ports' "Firewall TCP $KestrelHttpsPort inbound" 'INFO' 'no enabled inbound allow rule (needed only if clients connect to PowerSyncPro directly, not through IIS)' }
+    }
+
+    # ---------------- Active Directory ----------------
+    Write-Host ""
+    Info "== Active Directory =="
+    # Ask first: AD is only needed for directory synchronisation and AD-based migrations.
+    # Without a console to answer, the server's own domain is tested when it is joined.
+    $testAd = $cs.PartOfDomain
+    if ($interactive) {
+        Write-Host "PowerSyncPro connects to Active Directory for directory synchronisation and for migrations from or to AD."
+        $answer = Read-PrereqInput "Test connectivity to Active Directory domain controllers? (Y/N)"
+        $testAd = ($answer -match '^(y|yes)$')
+    }
+    $dcTargets = @()
+    if ($testAd) {
+        if ($cs.PartOfDomain) {
+            $dc = $cs.Domain
+            try { $dc = [System.DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain().FindDomainController().Name } catch { $dc = $cs.Domain }
+            Info "This server's domain $($cs.Domain): testing domain controller $dc"
+            $dcTargets += $dc
+        }
+        if ($interactive) {
+            while ($true) {
+                $prompt = if ($dcTargets.Count) { "Enter a domain controller (or domain name) of another domain to test, or press Enter to continue" } else { "Enter a domain controller (or domain name) to test, or press Enter to continue" }
+                $extra = Read-PrereqInput $prompt
+                if (-not $extra) { break }
+                $dcTargets += $extra
+            }
+        }
+    }
+    if (-not $dcTargets.Count) {
+        Add-PrereqResult 'Active Directory' 'Domain controllers' 'INFO' 'not tested (not needed when migrating between Entra ID tenants only)'
+    }
+    foreach ($dc in $dcTargets) {
+        foreach ($p in @(@{ Port = 389; Name = 'LDAP' }, @{ Port = 636; Name = 'LDAPS' })) {
+            $item = "{0} {1} ({2})" -f $dc, $p.Name, $p.Port
+            switch (Test-TcpPort -ComputerName $dc -Port $p.Port) {
+                'Open' { Add-PrereqResult 'Active Directory' $item 'PASS' 'reachable' }
+                'NoDns' { Add-PrereqResult 'Active Directory' $item 'WARN' 'does not resolve in DNS' 'Check the name and this server''s DNS settings.' }
+                default {
+                    $why = if ($p.Port -eq 636) { 'needed only if PowerSyncPro connects to this domain with LDAPS' } else { 'needed to synchronise with or migrate from this domain' }
+                    Add-PrereqResult 'Active Directory' $item 'WARN' "no answer ($why)" "Allow TCP $($p.Port) from this server to the domain controller."
+                }
+            }
+        }
+    }
+
+    # ---------------- Microsoft 365 ----------------
+    Write-Host ""
+    Info "== Microsoft 365 =="
+    foreach ($endpoint in $PrereqCloudEndpoints) {
+        switch (Test-TcpPort -ComputerName $endpoint -Port 443 -TimeoutMs 5000) {
+            'Open' { Add-PrereqResult 'Microsoft 365' $endpoint 'PASS' 'reachable on TCP 443' }
+            'NoDns' { Add-PrereqResult 'Microsoft 365' $endpoint 'FAIL' 'does not resolve in DNS' 'PowerSyncPro needs outbound HTTPS to Microsoft 365. Check this server''s DNS settings.' }
+            default {
+                Add-PrereqResult 'Microsoft 365' $endpoint 'FAIL' 'no answer on TCP 443' `
+                    'PowerSyncPro needs outbound HTTPS to Microsoft 365. Allow it through the firewall. If this server reaches the internet through a proxy server, this test can fail although access through the proxy works.'
+            }
+        }
+    }
+
+    Write-PrereqSummary
+}
+function Write-PrereqSummary {
+    # The end-of-check report from $script:PrereqResults: one line per area, what to
+    # fix, what to review, and a single verdict (READY / READY WITH WARNINGS / NOT READY).
+    $fails  = @($script:PrereqResults | Where-Object { $_.Status -eq 'FAIL' })
+    $warns  = @($script:PrereqResults | Where-Object { $_.Status -eq 'WARN' })
+    $passes = @($script:PrereqResults | Where-Object { $_.Status -eq 'PASS' })
+    $rule = '=' * 100
+    Write-Host ""
+    Write-Host $rule -ForegroundColor Cyan
+    Write-Host ("  PowerSyncPro prerequisite check: {0}, {1}" -f $env:COMPUTERNAME, (Get-Date -Format 'yyyy-MM-dd HH:mm')) -ForegroundColor Cyan
+    Write-Host $rule -ForegroundColor Cyan
+
+    # One line per area, coloured by its worst result.
+    foreach ($area in @($script:PrereqResults | ForEach-Object { $_.Area } | Select-Object -Unique)) {
+        $rows = @($script:PrereqResults | Where-Object { $_.Area -eq $area })
+        $nFail = @($rows | Where-Object { $_.Status -eq 'FAIL' }).Count
+        $nWarn = @($rows | Where-Object { $_.Status -eq 'WARN' }).Count
+        $nPass = @($rows | Where-Object { $_.Status -eq 'PASS' }).Count
+        if ($nFail) { $areaStatus = 'FAIL'; $color = 'Red' }
+        elseif ($nWarn) { $areaStatus = 'WARN'; $color = 'Yellow' }
+        elseif ($nPass) { $areaStatus = 'OK'; $color = 'Green' }
+        else { $areaStatus = 'INFO'; $color = 'Gray' }
+        $counts = @()
+        if ($nPass) { $counts += "$nPass passed" }
+        if ($nWarn) { $counts += "$nWarn warning(s)" }
+        if ($nFail) { $counts += "$nFail failed" }
+        if (-not $counts.Count) { $counts += 'information only' }
+        Write-Host ("  {0,-18} {1,-5} {2}" -f $area, $areaStatus, ($counts -join ', ')) -ForegroundColor $color
+    }
+    Write-Host ("  {0,-18} {1,-5} {2} passed, {3} warning(s), {4} failed" -f 'Total', '', $passes.Count, $warns.Count, $fails.Count)
+
+    if ($fails.Count) {
+        Write-Host ""
+        Err "Fix before installing PowerSyncPro:"
+        foreach ($r in $fails) {
+            Write-Host (" - [{0}] {1}: {2}" -f $r.Area, $r.Item, $r.Detail) -ForegroundColor Red
+            if ($r.Fix) { Write-Host ("     {0}" -f $r.Fix) -ForegroundColor Gray }
+        }
+    }
+    if ($warns.Count) {
+        Write-Host ""
+        Warn "Review:"
+        foreach ($r in $warns) {
+            Write-Host (" - [{0}] {1}: {2}" -f $r.Area, $r.Item, $r.Detail) -ForegroundColor Yellow
+            if ($r.Fix) { Write-Host ("     {0}" -f $r.Fix) -ForegroundColor Gray }
+        }
+    }
+
+    # The verdict, last, so it is the first thing seen when the check finishes.
+    if ($fails.Count) {
+        $verdictColor = 'Red'
+        $verdict = "  RESULT: NOT READY. {0} problem(s) must be fixed before installing PowerSyncPro (listed above)." -f $fails.Count
+    }
+    elseif ($warns.Count) {
+        $verdictColor = 'Yellow'
+        $verdict = "  RESULT: READY, WITH WARNINGS. The required prerequisites are in place; review the {0} warning(s) above." -f $warns.Count
+    }
+    else {
+        $verdictColor = 'Green'
+        $verdict = "  RESULT: READY. This server meets every PowerSyncPro prerequisite checked."
+    }
+    Write-Host ""
+    Write-Host $rule -ForegroundColor $verdictColor
+    Write-Host $verdict -ForegroundColor $verdictColor
+    Write-Host $rule -ForegroundColor $verdictColor
+    if ($fails.Count) {
+        Write-Host "  To install missing prerequisites (runtimes, SQL Server Express, IIS) automatically, run this script with -PreReqOnly."
+    }
+    Write-Host "  Full log: $LogPath"
+}
 # ------------------ Menu & UI ------------------
 function Show-CertificateTypeMenu {
     Clear-Host 2>$null
     Write-Host $asciiLogo -ForegroundColor Cyan
     Write-Host "PowerSyncPro Automated Installation Script - $scriptVer"
     Write-Host ""
+    # Shown here rather than before the menu: the Clear-Host above would wipe it.
+    if ($script:TargetHostname) {
+        if ($script:TargetHostnameSource -eq 'Detected') {
+            Write-Host ("Existing configuration found for {0} - renewing. The hostname will not be asked for." -f $script:TargetHostname) -ForegroundColor Green
+            Write-Host "(To use a different hostname, run again with -Hostname <fqdn>.)"
+        }
+        else {
+            Write-Host ("Hostname: {0} (from -Hostname)." -f $script:TargetHostname) -ForegroundColor Green
+        }
+        Write-Host ""
+    }
     Write-Host "Which type of certificate would you like to use for this installation?" -ForegroundColor Cyan
     Write-Host ""
 
@@ -4012,18 +5373,33 @@ function Run-Wizard {
             Write-Host "   A scheduled task will be installed to automatically handle renewal every 90 days."
             Write-Host ""
 
-            # Hostname input with format validation
-            while ($true) {
-                $PublicHostname = Read-Host "Enter the public hostname (A record) for this system (e.g. psp.company.com)"
-                if (Test-HostnameFormat -Name $PublicHostname) { break }
-                Write-Host "Invalid hostname format. Please enter a valid FQDN." -ForegroundColor Yellow
+            # Hostname: -Hostname or the existing configuration when there is one, else ask.
+            if ($script:TargetHostname) {
+                $PublicHostname = $script:TargetHostname
+                Info "Using hostname $PublicHostname."
+            }
+            else {
+                while ($true) {
+                    $PublicHostname = Read-Host "Enter the public hostname (A record) for this system (e.g. psp.company.com)"
+                    if (Test-HostnameFormat -Name $PublicHostname) { break }
+                    Write-Host "Invalid hostname format. Please enter a valid FQDN." -ForegroundColor Yellow
+                }
             }
 
-            # Email validation loop
-            while ($true) {
+            # E-mail: reuse the one the existing renewal task was set up with for this
+            # hostname, else ask.
+            $ContactEmail = $null
+            if ($script:LetsEncryptTask -and $script:LetsEncryptTask.ContactEmail -and
+                $script:LetsEncryptTask.Domain -eq $PublicHostname -and
+                $script:LetsEncryptTask.ContactEmail -match '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$') {
+                $ContactEmail = $script:LetsEncryptTask.ContactEmail
+                Info "Using the renewal e-mail address already set up: $ContactEmail"
+            }
+            while (-not $ContactEmail) {
                 $ContactEmail = Read-Host "Enter your e-mail address for LetsEncrypt renewal notifications"
                 if ($ContactEmail -match '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$') { break }
                 Write-Host "Invalid email format. Please enter a valid e-mail (e.g. user@foo.com or user@foo.co.uk)" -ForegroundColor Yellow
+                $ContactEmail = $null
             }
 
             # Resolve DNS A records using public resolvers
@@ -4185,7 +5561,7 @@ function Run-Wizard {
             }
 
             # --- Resolve which name this server is published under ---
-            $HostChoice = Resolve-CertHostname -CertFqdns $CertFqdns
+            $HostChoice = Resolve-CertHostname -CertFqdns $CertFqdns -PreferredHostname $script:TargetHostname
 
             # --- Final config object ---
             $CertConfig = [PSCustomObject]@{
@@ -4206,10 +5582,16 @@ function Run-Wizard {
             Write-Host "WARNING: Self-Signed certificates may cause functionality issues when using PowerSyncPro with SSL. This option is not recommended." -ForegroundColor Red
             Write-Host "You may need to export the self signed certificate produced into the Root Certificate Store on Endpoints for full functionality."
 
-            while ($true) {
-                $SelfSignedHostname = Read-Host "Enter the FQDN that will be used for this system (e.g. psp.company.com)"
-                if (Test-HostnameFormat -Name $SelfSignedHostname) { break }
-                Warn "Invalid hostname format. Please enter a valid FQDN."
+            if ($script:TargetHostname) {
+                $SelfSignedHostname = $script:TargetHostname
+                Info "Using hostname $SelfSignedHostname."
+            }
+            else {
+                while ($true) {
+                    $SelfSignedHostname = Read-Host "Enter the FQDN that will be used for this system (e.g. psp.company.com)"
+                    if (Test-HostnameFormat -Name $SelfSignedHostname) { break }
+                    Warn "Invalid hostname format. Please enter a valid FQDN."
+                }
             }
 
             $CertConfig = [PSCustomObject]@{
@@ -4230,7 +5612,7 @@ function Run-Wizard {
             if ($chosenCert) {
                 # Read the names off the certificate and resolve which one this server is
                 # published under, using the same wildcard / multi-SAN handling as BYOC.
-                $CertFqdns = @($chosenCert.DnsNameList | ForEach-Object { $_.Unicode })
+                $CertFqdns = @(Get-CertDnsNames -Certificate $chosenCert)
                 if ($CertFqdns.Count -eq 0) {
                     $CertFqdns = @($chosenCert.GetNameInfo('SimpleName', $false))
                 }
@@ -4238,7 +5620,7 @@ function Run-Wizard {
                 Info "Certificate DNS names:"
                 $CertFqdns | ForEach-Object { Write-Host "  $_" -ForegroundColor Gray }
 
-                $HostChoice = Resolve-CertHostname -CertFqdns $CertFqdns
+                $HostChoice = Resolve-CertHostname -CertFqdns $CertFqdns -PreferredHostname $script:TargetHostname
 
                 $CertConfig = [PSCustomObject]@{
                     Type              = 'Existing'
@@ -4307,15 +5689,45 @@ try{
     $RemoteBackend = $false
     $LockAdminSite = $false
 
+    # The initial admin password handed to the MSI (if any); shown once after the install.
+    $msiAdminPassword = $null
+
     # Tracks whether a certificate was successfully applied. Previously only assigned
     # inside the certificate switch, so an unknown type or a failed ACL fix left it unset
     # and StrictMode threw when the completion banner read it.
     $certInstalled = $false
 
+    # PowerSyncPro MSI as acquired before the prerequisites (path + ProductVersion), and
+    # the source Install-PSP is handed. Initialised for StrictMode; set in the main
+    # sequence once the MSI has been obtained. Reverse-proxy mode never touches them.
+    $pspMsiPath = $null
+    $pspMsiVersion = $null
+    $pspInstallerSource = $PSPUrl
+
+    # Hostname the certificate steps use without asking (-Hostname, or detected from a
+    # previous run in reverse-proxy mode), the LetsEncrypt renewal task found on this
+    # server, and whether the operator asked for that task to be removed. Script scope:
+    # the wizard functions read them. Initialised for StrictMode.
+    $script:TargetHostname = $null
+    $script:TargetHostnameSource = $null
+    $script:LetsEncryptTask = $null
+    $removeLetsEncryptTask = $false
+
     # Evaluate CLI Flags
     # Validate mutually-exclusive and dependent CLI flags before doing any work.
     if ($PreReqOnly -and $CompletionOnly) {
         Err "You cannot run both Prequisites and Completion at the same time... Exiting."
+        exit 1
+    }
+
+    # -CheckPreReq only reports; reject install flags before any mode dispatch acts on them.
+    if ($CheckPreReq -and ($PreReqOnly -or $CompletionOnly -or $ReverseProxyOnly -or $IISOnly -or $PrepareOffline -or $InstallOffline -or
+            $Headless -or $IncludeSSMS -or $NoLockAdmin -or $Hostname -or $PSPBackendUrl -or $PSPServiceUser -or $PSPServicePassword)) {
+        Err "-CheckPreReq only reports on this server and cannot be combined with install flags. It accepts -PSPUrl, -DotNetMajor, -KestrelHttpPort, -KestrelHttpsPort and -SqlServer. Exiting."
+        exit 1
+    }
+    if ($SqlServer -and -not $CheckPreReq) {
+        Err "-SqlServer is only valid together with -CheckPreReq. Exiting."
         exit 1
     }
 
@@ -4334,8 +5746,8 @@ try{
     if ($PrepareOffline) {
         # Prepare is a standalone, online-only operation: build the bundle and exit.
         # It must not be combined with install-time flags.
-        if ($CompletionOnly -or $ReverseProxyOnly -or $IISOnly -or $Headless -or $PSPServiceUser -or $PSPServicePassword) {
-            Err "ERROR: -PrepareOffline cannot be combined with -CompletionOnly, -ReverseProxyOnly, -IISOnly, -Headless, or service account flags. Exiting."
+        if ($CompletionOnly -or $ReverseProxyOnly -or $IISOnly -or $Headless -or $PSPServiceUser -or $PSPServicePassword -or $Hostname) {
+            Err "ERROR: -PrepareOffline cannot be combined with -CompletionOnly, -ReverseProxyOnly, -IISOnly, -Headless, -Hostname, or service account flags. Exiting."
             exit 1
         }
         $script:OfflineMode = 'Prepare'
@@ -4343,7 +5755,7 @@ try{
         $asciiLogo
         Info "Running in PREPARE OFFLINE mode."
         Info "Bundle directory: $script:BundleDir"
-        Invoke-PrepareOffline -MetadataUrl $metadataUrl -IncludeSSMS:$IncludeSSMS
+        Invoke-PrepareOffline -DotNetMajor $DotNetMajor -IncludeSSMS:$IncludeSSMS
         exit 0
     }
 
@@ -4371,6 +5783,23 @@ try{
         # that can block installers on hardened servers. Clear it across the bundle.
         Info "Clearing Mark-of-the-Web from bundle files..."
         Get-ChildItem -Path $script:BundleDir -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+
+        # Runtime pre-check, before any prompting: a bundle carries exactly one .NET
+        # Hosting Bundle, and the .NET host never rolls forward across majors. If the MSI
+        # about to be installed (an operator-supplied local file via -PSPUrl, else the
+        # bundled one) needs a different runtime, fail here in seconds rather than after
+        # the operator has answered the SQL and certificate menus.
+        if (Test-Path $PSPUrl -PathType Leaf) { $offlineMsi = (Resolve-Path $PSPUrl).Path }
+        else { $offlineMsi = Resolve-OfflineAsset -Key 'psp' }
+        $offlineMsiVersion = Get-MsiProductVersion -Path $offlineMsi
+        $offlineChoice     = Resolve-PspDotNetMajor -PspVersion $offlineMsiVersion -Override $DotNetMajor
+        $bundleDotNetMajor = Get-OfflineBundleDotNetMajor -Manifest $offlineManifest
+        if ($bundleDotNetMajor -gt 0 -and $bundleDotNetMajor -ne $offlineChoice.Major) {
+            Err ("This offline bundle carries the .NET {0} Hosting Bundle, but PowerSyncPro {1} requires .NET {2}." -f $bundleDotNetMajor, $offlineMsiVersion, $offlineChoice.Major)
+            Err "Rebuild the bundle with -PrepareOffline -PSPUrl <path to this MSI>, or install the PowerSyncPro version the bundle was prepared for. Exiting."
+            exit 1
+        }
+        Ok ("Bundle runtime check passed: PowerSyncPro {0} with the .NET {1} Hosting Bundle." -f $offlineMsiVersion, $offlineChoice.Major)
         Ok "Offline bundle ready."
     }
 
@@ -4381,6 +5810,16 @@ try{
     if (-not $isAdmin) {
         Err "This operation requires an elevated (Run as Administrator) PowerShell session. Exiting."
         exit 1
+    }
+
+    # Read-only prerequisite report: runs before any install-mode resolution and exits.
+    if ($CheckPreReq) {
+        $asciiLogo
+        Info "Checking this server against the PowerSyncPro prerequisites. Nothing will be installed or changed."
+        Invoke-PrereqCheck -DotNetMajor $DotNetMajor -PSPUrl $PSPUrl -KestrelHttpPort $KestrelHttpPort -KestrelHttpsPort $KestrelHttpsPort -SqlServer $SqlServer `
+            -HttpPortGiven:($PSBoundParameters.ContainsKey('KestrelHttpPort')) -HttpsPortGiven:($PSBoundParameters.ContainsKey('KestrelHttpsPort')) | Out-Null
+        if (@($script:PrereqResults | Where-Object { $_.Status -eq 'FAIL' }).Count -gt 0) { exit 1 }
+        exit 0
     }
 
     # -----------------------------------------------------------------------------------
@@ -4424,6 +5863,12 @@ try{
 
     if ((-not $ReverseProxyOnly) -and $NoLockAdmin) {
         Err "-NoLockAdmin is only valid together with -ReverseProxyOnly. Exiting."
+        exit 1
+    }
+
+    # -Hostname feeds the certificate steps, which -PreReqOnly never reaches.
+    if ($Hostname -and $PreReqOnly) {
+        Err "-Hostname cannot be combined with -PreReqOnly; the certificate is configured in the second half of the install. Exiting."
         exit 1
     }
 
@@ -4473,7 +5918,6 @@ try{
 
         # Expand .\username into HOSTNAME\username if needed
         if ($PSPServiceUser -like '.\*') {
-            $hostname = $env:COMPUTERNAME
             $PSPServiceUser = $PSPServiceUser -replace "^\.\\", "$env:COMPUTERNAME\"
             Info "Expanded local user reference to: $PSPServiceUser"
         }
@@ -4888,6 +6332,22 @@ try{
 
     # Run the certificate setup menu if we are not only doing prereqs.
     if (-not $PreReqOnly) {
+        # Renewal detection. -Hostname wins; otherwise a reverse-proxy run on a server this
+        # script already configured reuses the hostname it was published under, so renewing
+        # or replacing the certificate does not ask for it again.
+        $script:LetsEncryptTask = Get-LetsEncryptRenewalTask
+        $detectedHost = $null
+        if ($ReverseProxyOnly) { $detectedHost = Get-ExistingProxyHostname }
+        if ($Hostname) {
+            $script:TargetHostname = $Hostname.ToLower()
+            $script:TargetHostnameSource = 'Parameter'
+        }
+        elseif ($detectedHost) {
+            $script:TargetHostname = $detectedHost
+            $script:TargetHostnameSource = 'Detected'
+            Info "Existing configuration found for $detectedHost."
+        }
+
         # Start Menu Loop for Certificate Configuration
         try {
             while ($true) {
@@ -4901,6 +6361,19 @@ try{
                 if ($confirm -match '^(Y|y)$') { break }
                 Write-Host ""
                 Write-Host "Restarting wizard..." -ForegroundColor Yellow
+            }
+
+            # Moving away from LetsEncrypt: the weekly renewal task would keep requesting
+            # LetsEncrypt certificates and bind each one to 443, replacing the certificate
+            # chosen here. Ask now, with the other questions; it is removed only once the
+            # new certificate is in place, so a failed switch keeps working renewals.
+            if ($CertConfig.Type -ne 'LetsEncrypt' -and $script:LetsEncryptTask) {
+                Write-Host ""
+                $leFor = if ($script:LetsEncryptTask.Domain) { " for $($script:LetsEncryptTask.Domain)" } else { "" }
+                Warn ("This server has a LetsEncrypt renewal task ({0}){1}." -f $script:LetsEncryptTask.TaskName, $leFor)
+                Write-Host "If it stays, it will keep renewing the LetsEncrypt certificate and bind it to port 443,"
+                Write-Host ("replacing the {0} certificate configured now." -f $CertConfig.Type)
+                $removeLetsEncryptTask = Confirm-YesNo -Message "Remove the LetsEncrypt renewal task once the new certificate is installed?"
             }
 
             Write-Host ""
@@ -4964,8 +6437,47 @@ try{
             }
         }
 
-        if (-not (Test-dotNet8Hosting -RequiredVersions $DotNetVer)) {
-            Install-dotNet8Hosting -metadataUrl $metadataUrl -tempDir $tempDir @dnSplat
+        # -------------------------------------------------------------------------------
+        # Obtain the PowerSyncPro MSI BEFORE the prerequisites. Its ProductVersion decides
+        # which ASP.NET Core Hosting Bundle this server needs (3.4+ = .NET 10, earlier =
+        # .NET 8), and the .NET host never rolls forward across majors, so guessing wrong
+        # leaves a service that will not start. -PreReqOnly downloads it for the same
+        # reason and leaves the MSI in C:\Temp for the operator to run by hand.
+        # -------------------------------------------------------------------------------
+        try {
+            $pspMsiPath    = Get-PspInstaller -PSPUrl $PSPUrl -tempDir $tempDir
+            $pspMsiVersion = Get-MsiProductVersion -Path $pspMsiPath
+            Ok "PowerSyncPro installer version: $pspMsiVersion"
+        }
+        catch {
+            if ($DotNetMajor -gt 0) {
+                Warn "Could not obtain or inspect the PowerSyncPro installer: $($_.Exception.Message)"
+                Warn "Continuing with .NET $DotNetMajor as instructed by -DotNetMajor."
+                $pspMsiPath = $null
+                $pspMsiVersion = $null
+            }
+            else {
+                Err "Could not obtain or inspect the PowerSyncPro installer: $($_.Exception.Message)"
+                Err "Check -PSPUrl (and network access to it), or pass -DotNetMajor 8 or -DotNetMajor 10 to choose the runtime explicitly. Exiting."
+                exit 1
+            }
+        }
+        if ($pspMsiPath) { $pspInstallerSource = $pspMsiPath }
+
+        $dotNetChoice = Resolve-PspDotNetMajor -PspVersion $pspMsiVersion -Override $DotNetMajor
+        if ($dotNetChoice.Source -eq 'override') {
+            Info ("Using the .NET {0} Hosting Bundle as requested by -DotNetMajor (PowerSyncPro {1})." -f $dotNetChoice.Major, $pspMsiVersion)
+        }
+        else {
+            Info ("PowerSyncPro {0} requires the .NET {1} Hosting Bundle." -f $pspMsiVersion, $dotNetChoice.Major)
+        }
+
+        # (Offline installs already verified the bundle carries this runtime, in the
+        # -InstallOffline dispatch block, before any prompting.)
+        $DotNetVer = @([string]$dotNetChoice.Major)
+
+        if (-not (Test-DotNetHosting -RequiredVersions $DotNetVer)) {
+            Install-DotNetHosting -Major $dotNetChoice.Major -tempDir $tempDir @dnSplat
         }
 
         if (-not (Test-VCRedistributable -RequiredVersion $vcVer)){
@@ -5068,6 +6580,9 @@ try{
         Write-Host "------------------------------------------------------------------------------------------------------------" -ForegroundColor Green
         Write-Host $asciiLogo
         Write-Host "Prerequisite installation completed..." -ForegroundColor Green
+        if ($pspMsiPath) {
+            Write-Host ("The PowerSyncPro installer (version {0}) is ready at: {1}" -f $pspMsiVersion, $pspMsiPath)
+        }
         Write-Host "You can now complete your PowerSyncPro Installation using the PowerSyncPro MSI."
         Write-Host "Once the installation is completed and PowerSyncPro is running, you can"
         Write-Host "complete installation by running this script with the -CompletionOnly flag."
@@ -5079,17 +6594,26 @@ try{
     if (-not $PreReqOnly -and -not $ReverseProxyOnly) {
         # Install PSP, choose proper database for installation type.
         Info ("Installing PowerSyncPro using SQL instance '{0}'..." -f $SqlInstance)
+        # Random initial admin password handed to the MSI, when this MSI accepts one
+        if ($UseMsiAdminPassword -and $pspMsiPath -and (Test-MsiAcceptsProperty -Path $pspMsiPath -Name $MsiAdminPasswordProperty)) {
+            $msiAdminPassword = New-PspAdminPassword
+            Info "This PowerSyncPro installer sets the initial admin password; a random one will be used."
+        }
         if ($UseServiceAccount -eq $true) {
-            Install-PSP -PSPUrl $PSPUrl -tempDir $TempDir -SqlAddress $SqlAddress -SqlPort $SqlPort `
+            Install-PSP -PSPUrl $pspInstallerSource -tempDir $TempDir -SqlAddress $SqlAddress -SqlPort $SqlPort `
                         -SqlInstance $SqlInstance -SqlDatabase $SqlDatabase -FrontendHost $FrontendHost `
                         -httpPort $KestrelHttpPort -httpsPort $KestrelHttpsPort `
-                        -PSPServiceUser $PSPServiceUser -PSPServicePassword $PSPServicePassword
+                        -PSPServiceUser $PSPServiceUser -PSPServicePassword $PSPServicePassword `
+                        -AdminPassword $msiAdminPassword
         }
         else {
-            Install-PSP -PSPUrl $PSPUrl -tempDir $TempDir -SqlAddress $SqlAddress -SqlPort $SqlPort `
+            Install-PSP -PSPUrl $pspInstallerSource -tempDir $TempDir -SqlAddress $SqlAddress -SqlPort $SqlPort `
                         -SqlInstance $SqlInstance -SqlDatabase $SqlDatabase -FrontendHost $FrontendHost `
-                        -httpPort $KestrelHttpPort -httpsPort $KestrelHttpsPort
+                        -httpPort $KestrelHttpPort -httpsPort $KestrelHttpsPort `
+                        -AdminPassword $msiAdminPassword
         }
+        # PowerSyncPro exists now: find its appsettings.json for the certificate step.
+        $PspAppSettingsPath = Get-PspAppSettingsPath
     }
 
     # Setup Service Dependencies in Full Mode Only
@@ -5220,9 +6744,23 @@ try{
                     Add-FirewallRuleForPort -Port 80
                     # Run Cert Puller Script to Install Scripts
                     Info "Running CertPuller Script to grab LetsEncrypt Certificate for $FrontendHost..."
+                    # The CertPuller reports a failed request with 'exit 1' rather than an
+                    # exception, so check its exit code, and confirm a current LetsEncrypt
+                    # certificate for this host is actually in the store. Reset first so a
+                    # stale exit code from an earlier step cannot be mistaken for its result.
+                    $global:LASTEXITCODE = 0
                     Install-ACMECertificate -FrontendHost $FrontendHost -ContactEmail $CertConfig.Email -KestrelHttpsPort $KestrelHttpsPort
+                    $acmeExitCode = $LASTEXITCODE
+                    $acmeCert = Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object {
+                        ($_.Subject -like "*CN=$FrontendHost*" -or (Get-CertDnsNames -Certificate $_) -contains $FrontendHost) -and
+                        $_.Issuer -like "*Let's Encrypt*" -and $_.NotAfter -gt (Get-Date) -and $_.HasPrivateKey
+                    } | Sort-Object NotAfter -Descending | Select-Object -First 1
 
-                    if ([string]::IsNullOrWhiteSpace($PSPServiceUser) -or
+                    if ($acmeExitCode -ne 0 -or -not $acmeCert) {
+                        Warn ("LetsEncrypt did not issue a certificate for {0} (CertPuller exit code {1})." -f $FrontendHost, $acmeExitCode)
+                        $certInstalled = $false
+                    }
+                    elseif ([string]::IsNullOrWhiteSpace($PSPServiceUser) -or
                         $PSPServiceUser -eq "LocalSystem" -or
                         $PSPServiceUser -eq "NT AUTHORITY\SYSTEM" -or
                         $PSPServiceUser -eq "NT AUTHORITY\NetworkService" -or
@@ -5371,6 +6909,30 @@ try{
             }
         }
 
+        # LetsEncrypt renewal task the operator chose to remove when switching certificate
+        # type. Only once the new certificate is in place: if it failed, the task is what
+        # still keeps this server's HTTPS certificate current.
+        if ($removeLetsEncryptTask) {
+            if ($certInstalled) {
+                try {
+                    Unregister-ScheduledTask -TaskName $script:LetsEncryptTask.TaskName -Confirm:$false -ErrorAction Stop
+                    Ok "Removed the LetsEncrypt renewal task ($($script:LetsEncryptTask.TaskName))."
+                    Info "The previous LetsEncrypt certificate is still in the certificate store and expires on its own; delete it there if no longer wanted."
+                }
+                catch {
+                    Warn "Could not remove the LetsEncrypt renewal task: $($_.Exception.Message)"
+                    Warn "Remove it in Task Scheduler ($($script:LetsEncryptTask.TaskName)) so it does not replace the new certificate."
+                }
+            }
+            else {
+                Warn "The new certificate was not installed, so the LetsEncrypt renewal task has been kept."
+            }
+        }
+
+        # The admin password this run gave the MSI (full install only) is shown once now, on the
+        # console only, BEFORE the completion notice: the notice is kept in the log.
+        if (-not $ReverseProxyOnly -and $msiAdminPassword) { Show-PspPasswordOnce -Password $msiAdminPassword }
+
         # Complete. Let the user know that installation is complete.
 
         # Ensure that the dash deliminator at the top and bottom of this block is not changed, the Azure Image uses it to write the readme. -JRR
@@ -5451,9 +7013,21 @@ try{
                 Write-Host "PowerSyncPro is now available at https://$FrontendHost/ from any machine that can reach this server." -ForegroundColor Yellow
                 Write-Host "Admin access is currently restricted to localhost - run C:\Scripts\WebConfig_Editor.ps1 to allow access from your IP before logging in." -ForegroundColor Yellow
             }
+            Write-Host ""
         }
+        # The notice reports what this run gave the MSI: a generated password (shown once
+        # above) or the product default.
         if (-not $ReverseProxyOnly) {
-            Write-Host "The default password is admin / 123qwe, please change it." -ForegroundColor Yellow
+            if ($msiAdminPassword) {
+                Write-Host "Admin password: shown on screen during setup; it is not saved on this server." -ForegroundColor Yellow
+                Write-Host "Please change it after you first log in. If it is lost, contact PowerSyncPro support." -ForegroundColor Yellow
+            }
+            else {
+                Write-Host ("The default password is admin / {0}, please change it." -f $DefaultAdminPassword) -ForegroundColor Yellow
+            }
+        }
+        if (-not $RemoteBackend) {
+            Write-Host "Before deploying Migration Agents, create the Migration Agent certificate and Pre-Shared Key in the PowerSyncPro portal." -ForegroundColor Cyan
         }
         Write-Host "`n"
         Write-Host "We recommend you reboot your server before using PowerSyncPro." -ForegroundColor Yellow
