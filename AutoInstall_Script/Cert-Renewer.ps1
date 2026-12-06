@@ -25,7 +25,8 @@
     Optional. Defaults to "Cert:\LocalMachine\My"
 
 .PARAMETER AppSettingsPath
-    Optional. Defaults to "C:\Program Files\PowerSyncPro\appsettings.json"
+    Optional. Defaults to appsettings.json in the folder of the PowerSyncPro service
+    executable, else "C:\Program Files\PowerSyncPro\appsettings.json"
 
 .PARAMETER SiteName
     Optional. Defaults to "Default Web Site"
@@ -35,10 +36,23 @@
 param(
     [string]$PfxPath,
     [string]$StoreLocation = "Cert:\LocalMachine\My",
-    [string]$AppSettingsPath = "C:\Program Files\PowerSyncPro\appsettings.json",
+    [string]$AppSettingsPath,
     [string]$SiteName = "Default Web Site",
     [int]$KestrelHttpsPort = 5001
 )
+
+# PowerSyncPro can be installed outside the default folder: unless -AppSettingsPath is
+# given, take the folder of the PowerSyncPro service executable when it holds appsettings.json.
+if (-not $AppSettingsPath) {
+    $AppSettingsPath = "C:\Program Files\PowerSyncPro\appsettings.json"
+    $pspSvc = Get-CimInstance Win32_Service -Filter "Name='PowerSyncPro'" -ErrorAction SilentlyContinue
+    if ($pspSvc -and $pspSvc.PathName) {
+        if ($pspSvc.PathName -match '^\s*"([^"]+)"') { $pspSvcExe = $Matches[1] }
+        else { $pspSvcExe = ($pspSvc.PathName -split '\s+(?=[-/])')[0].Trim() }
+        $svcAppSettings = Join-Path (Split-Path -Path $pspSvcExe -Parent) 'appsettings.json'
+        if (Test-Path -LiteralPath $svcAppSettings) { $AppSettingsPath = $svcAppSettings }
+    }
+}
 
 $asciiLogo=@"
  ____                        ____                   ____            
