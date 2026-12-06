@@ -67,7 +67,7 @@ function Warn  { param($Message) Write-Host "[!] $Message" -ForegroundColor Yell
 function Err   { param($Message) Write-Host "[-] $Message" -ForegroundColor Red }
 
 # ---------------------------------------------------------------------------
-# Helper Function: Grant-PrivateKeyAccess (compatible PowerShell 5–7)
+# Helper Function: Grant-PrivateKeyAccess (compatible PowerShell 5-7)
 # ---------------------------------------------------------------------------
 function Grant-PrivateKeyAccess {
     param(
@@ -319,7 +319,15 @@ if (-not $svc) {
 # ---------------------------------------------------------------------------
 # Update appsettings.json
 # ---------------------------------------------------------------------------
+# PowerSyncPro can be installed outside the default folder: take the folder of the
+# PowerSyncPro service executable when it holds appsettings.json.
 $appSettingsPath = "C:\Program Files\PowerSyncPro\appsettings.json"
+if ($svc -and $svc.PathName) {
+    if ($svc.PathName -match '^\s*"([^"]+)"') { $svcExe = $Matches[1] }
+    else { $svcExe = ($svc.PathName -split '\s+(?=[-/])')[0].Trim() }
+    $svcAppSettings = Join-Path (Split-Path -Path $svcExe -Parent) 'appsettings.json'
+    if (Test-Path -LiteralPath $svcAppSettings) { $appSettingsPath = $svcAppSettings }
+}
 
 try {
     if (Test-Path $appSettingsPath) {
