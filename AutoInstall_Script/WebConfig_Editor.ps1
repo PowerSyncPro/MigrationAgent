@@ -1,3 +1,65 @@
+<#
+.SYNOPSIS
+    Manages the IIS reverse proxy configuration for a PowerSyncPro installation.
+
+.DESCRIPTION
+    Provides a command-line interface for viewing and modifying the web.config used by the IIS
+    reverse proxy installed by PSP_AutoInstall.ps1. Supports adding and removing IP/CIDR allowlist
+    entries, updating the reverse proxy rewrite FQDN, and viewing the current configuration.
+    A timestamped backup of web.config is created automatically before any change is saved.
+    Run 'iisreset /noforce' after making changes for them to take effect in IIS.
+
+.NOTES
+    Date            February/2026
+    Disclaimer:     This script is provided 'AS IS'. No warrantee is provided either expressed or implied. Declaration Software Ltd cannot be held responsible for any misuse of the script.
+    Version:        0.1
+    Updated:        Initial Release.
+    Copyright (c)   2026 Declaration Software
+
+.PARAMETER ConfigPath
+    Path to the web.config file. Defaults to "C:\inetpub\wwwroot\web.config".
+
+.PARAMETER AddAllowedAddresses
+    One or more IP addresses or CIDR ranges to add to the IIS IP allowlist (e.g. "10.0.0.0/8", "192.168.1.50").
+    Plain IPs without a prefix length are treated as /32.
+
+.PARAMETER RemoveAllowedAddresses
+    One or more IP addresses or CIDR ranges to remove from the IIS IP allowlist.
+
+.PARAMETER SetFQDN
+    Updates the reverse proxy outbound rewrite rule to use the specified domain (e.g. "psp.company.com").
+    Use this after changing the server's hostname or certificate.
+
+.PARAMETER GetConfig
+    Displays the current allowed IP list and rewrite FQDN without making any changes.
+
+.PARAMETER AsJson
+    Outputs the current configuration as JSON. Can be combined with any other flag.
+
+.PARAMETER DryRun
+    Previews changes without writing to disk. No backup is created and web.config is not modified.
+
+.EXAMPLE
+    .\WebConfig_Editor.ps1 -GetConfig
+    Shows the current allowed IP list and rewrite FQDN.
+
+.EXAMPLE
+    .\WebConfig_Editor.ps1 -AddAllowedAddresses "10.0.0.0/8", "192.168.1.50"
+    Adds a /8 subnet and a single host to the IP allowlist.
+
+.EXAMPLE
+    .\WebConfig_Editor.ps1 -RemoveAllowedAddresses "192.168.1.50"
+    Removes a single host from the IP allowlist.
+
+.EXAMPLE
+    .\WebConfig_Editor.ps1 -SetFQDN "psp.newdomain.com"
+    Updates the reverse proxy rewrite domain.
+
+.EXAMPLE
+    .\WebConfig_Editor.ps1 -AddAllowedAddresses "172.16.0.0/12" -DryRun
+    Previews the change without modifying web.config.
+#>
+
 param(
     [string]$ConfigPath = "C:\inetpub\wwwroot\web.config",
 
