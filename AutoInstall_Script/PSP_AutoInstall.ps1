@@ -52,6 +52,7 @@
     Updated : 2nd November, 2026 - A generated admin password is no longer written to disk. It is shown once on the console only (not in the installation log, so not in the Marketplace desktop ReadMe), and the operator must type COPIED to confirm they have saved it; the prompt and taskbar button flash until they do, then the screen is cleared. - JRR
     Updated : 3rd November, 2026 - Added -CheckPreReq, a read-only check of the server against the PowerSyncPro prerequisites (replaces CheckPSPServerPrerequisites.ps1), including SQL Server on another server via -SqlServer. Installing IIS now also adds Static Content, HTTP Errors, Default Document and HTTP Logging when IIS was already installed without them (without Static Content the LetsEncrypt challenge failed with HTTP 500.21). - JRR
     Updated : 5th November, 2026 - PowerSyncPro installed outside the default folder is now found: appsettings.json is located from the PowerSyncPro service (or the installed-programs list) instead of assuming C:\Program Files\PowerSyncPro, so -ReverseProxyOnly, -CheckPreReq and the certificate steps work with a custom install folder (it previously reported PowerSyncPro as not installed and offered a standalone proxy). Unknown parameters are now rejected instead of being silently ignored. A failed .NET Hosting Bundle install now stops the run with its exit code and log (it waits and retries if another install is in progress) instead of failing later in the PowerSyncPro MSI. The completion notice reminds you to create the Migration Agent certificate and Pre-Shared Key in the PowerSyncPro portal, and reports the default admin password when the MSI did not take a generated one. -CheckPreReq assumes the current release (.NET 10) when the PowerSyncPro version is unknown. - JRR
+    Updated : 11th December, 2026 - Fixed IIS half-installing, then URL Rewrite failing, when Windows updates are waiting for a restart. The script now stops and asks for a restart instead. - JRR
     Copyright (c) 2026 Declaration Software
 
 .PARAMETER PSPUrl
@@ -1698,7 +1699,8 @@ function Install-IIS {
 
     if (-not $IISInstalled) {
         Info "Installing IIS..."
-        Install-WindowsFeature -Name Web-Server -IncludeManagementTools
+        $iisResult = Install-WindowsFeature -Name Web-Server -IncludeManagementTools
+        Assert-FeatureInstall -Result $iisResult -Name 'IIS'
         Ok "IIS Sucessfully Installed on this Server."
     }
     else {
@@ -1707,7 +1709,8 @@ function Install-IIS {
 
     if (-not $WebIPInstalled) {
         Info "Installing Web-IP-Security..."
-        Add-WindowsFeature Web-IP-Security
+        $webIpResult = Add-WindowsFeature Web-IP-Security
+        Assert-FeatureInstall -Result $webIpResult -Name 'IIS Web IP Security'
         Ok "IIS Web IP Security Installed..."
     }
     else {
@@ -1723,13 +1726,55 @@ function Install-IIS {
     if ($missingRoleServices.Count -gt 0) {
         Info "Installing IIS role services not present on this server: $($missingRoleServices -join ', ')..."
         $roleResult = Install-WindowsFeature -Name $missingRoleServices
-        if (-not $roleResult.Success) {
-            throw "Installing IIS role services ($($missingRoleServices -join ', ')) failed. Install them with Server Manager and re-run the script."
-        }
+        Assert-FeatureInstall -Result $roleResult -Name "IIS role services ($($missingRoleServices -join ', '))"
         Ok "IIS role services installed: $($missingRoleServices -join ', ')."
     }
     else {
         Ok "Required IIS role services are installed ($($requiredRoleServices -join ', '))."
+    }
+}
+function Stop-IfRestartPending {
+    <#
+    .SYNOPSIS
+        Stops the script, before it installs anything, when installed Windows updates are
+        waiting for a restart.
+    .DESCRIPTION
+        With updates installed but the server not restarted, Install-WindowsFeature only
+        stages IIS and the URL Rewrite install that follows fails. Stopping first leaves the
+        server unchanged, so the operator restarts and runs the script again.
+
+        Only the Windows Update RebootRequired flag stops the script. Component servicing
+        (CBS RebootPending) is set by Windows on its own while it stages downloaded updates,
+        and IIS installs normally in that state, so it is a warning only. If IIS then does
+        need a restart, Assert-FeatureInstall stops the script cleanly.
+        PendingFileRenameOperations is ignored: installers and Defender set it routinely.
+    #>
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
+        Warn "Windows reports pending servicing work. If IIS does not install, restart the server and run the script again."
+    }
+    if (-not (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')) { return }
+    Err "Windows updates have been installed and the server is waiting for a restart."
+    Err "Windows cannot finish installing IIS until the server restarts. Nothing has been changed."
+    Err "Restart the server, then run the script again with the same parameters."
+    exit 1
+}
+function Assert-FeatureInstall {
+    <#
+    .SYNOPSIS
+        Checks the result of Install-WindowsFeature / Add-WindowsFeature.
+    .DESCRIPTION
+        Stops the script when the feature did not install, or when Windows needs a restart
+        to finish installing it (typically because updates are pending). Carrying on would
+        fail later at URL Rewrite with a less useful error.
+    #>
+    param($Result, [string]$Name)
+    if (-not $Result.Success) {
+        throw ("Installing {0} failed (exit code {1}). If Windows Update is running or a restart is pending, let it finish, restart the server and run the script again." -f $Name, $Result.ExitCode)
+    }
+    if ("$($Result.RestartNeeded)" -eq 'Yes') {
+        Err "$Name was installed, but Windows needs a restart to finish installing it (usually because Windows updates are pending)."
+        Err "Restart the server, then run the script again with the same parameters."
+        exit 1
     }
 }
 function Test-IISFeatures {
@@ -6054,6 +6099,10 @@ try{
 
         Ok "OS check passed - continuing installation..."
 
+        # IIS cannot finish installing while Windows updates wait for a restart. Stop now,
+        # before SQL and the rest are installed, rather than failing at URL Rewrite later.
+        Stop-IfRestartPending
+
         if (-not [Environment]::UserInteractive) {
             Info "Non-interactive session detected (remote PS / Server Core)."
             Info "  - SQL Server will be installed silently via a SYSTEM scheduled task."
@@ -6320,6 +6369,8 @@ try{
         }
 
         $features = Test-IISFeatures
+        # Only when IIS still has to be installed - a renewal on a configured proxy is fine.
+        if (-not ($features.IISInstalled -and $features.WebIPInstalled)) { Stop-IfRestartPending }
         Install-IIS -IISInstalled $features.IISInstalled -WebIPInstalled $features.WebIPInstalled
 
         if (-not (Test-IISUrlRewrite)) {
