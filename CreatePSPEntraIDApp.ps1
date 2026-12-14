@@ -99,6 +99,8 @@
     Updated:    20th April 2026 - Switched from device code flow to interactive browser
                                   authentication; removed REST-based device code workaround.
     Updated:    23rd April 2026 - Added Device.Read.All to DirSyncHP permission profile.
+    Updated:    3rd Nov 2026    - Added Device.Read.All to MigrationAgentTarget permission
+                                  profile.
 #>
 
 param(
@@ -215,6 +217,7 @@ $permissionSets = @{
         DisplayName      = "PowerSyncPro - Migration Agent Target (Read Only)"
         Description      = "Read-only target tenant permissions for workstation migration"
         GraphPermissions = @(
+            "Device.Read.All",
             "Domain.Read.All",
             "User.Read.All"
         )
